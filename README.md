@@ -337,9 +337,11 @@ Data service (`backend/.env.example`):
 | `DATABASE_URL` | PostgreSQL (optional, see [The database](#the-database)). On Vercel use a pooler address in transaction mode, such as Supabase's on port 6543. `POSTGRES_URL` is read too. |
 | `CRON_SECRET` | Optional. When set, the keeper's scheduled check only answers callers that send it as a bearer token. |
 | `MAIL_*`, `PUBLIC_SITE_URL` | SMTP settings for the welcome email (optional). |
-| `COINGECKO_API_KEY`, `BLOCKCHAIR_API_KEY` | Optional keys that raise provider limits. A CoinGecko key also speeds up the sniper's token checks. |
+| `COINGECKO_API_KEY`, `BLOCKCHAIR_API_KEY` | Optional keys that raise provider limits. A CoinGecko key also speeds up the sniper's token checks. Bitcoin whales work without a Blockchair key, from the newest block on blockchain.info. |
 | `RELAY_API_KEY`, `ZEROX_API_KEY`, `SQUID_INTEGRATOR_ID` | Swap and bridge providers that need a key. See [Swaps and bridges](#swaps-and-bridges). They stay on the server. |
 | `ALCHEMY_API_KEY`, `SOLANA_RPC_URL` | Every token and NFT in EVM wallets, and your own Solana RPC. See [Wallet balances and NFTs](#wallet-balances-and-nfts). Both stay on the server. |
+| `ARBITRUM_RPC_URL` | Your own Arbitrum RPC for the whale tracker. The free public node refuses its log reads. Stays on the server. |
+| Solana whales | Read from `SOLANA_RPC_URL`, or from Alchemy when `ALCHEMY_API_KEY` is set and Solana is enabled on that Alchemy app. With neither, the Solana whale feed says it is turned off. |
 | `FX_SOURCES` | Optional. Comma separated exchange rate sources, tried in order. See [Display currency](#display-currency). |
 | `TWITTERAPI_IO_KEY`, `X_BEARER_TOKEN`, `ALPHA_ACCOUNTS`, `ALPHA_CALL_SPACING_MS` | The Alpha page's X data source and who it follows. See [Alpha](#alpha-what-top-traders-post-on-x). Keys stay on the server. |
 | `*_RPC_URL`, `TRACKED_SYMBOLS`, `WHALE_MIN_USD`, `STOCK_WATCHLIST`, `NEWS_FEEDS` | Optional tuning. |

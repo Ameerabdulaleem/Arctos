@@ -2,8 +2,14 @@
 //!
 //! * EVM chains (Ethereum, BNB Chain, Base, Arbitrum): native transfers read from
 //!   blocks (Ethereum and BNB Chain) plus ERC 20 `Transfer` logs for stablecoins,
-//!   wrapped ETH, BNB and BTC, via public JSON-RPC.
-//! * Bitcoin: large transactions from the Blockchair public API.
+//!   wrapped ETH, BNB and BTC, via JSON-RPC. `ARBITRUM_RPC_URL` (and the other
+//!   `*_RPC_URL` settings) swap the free public nodes for your own.
+//! * Solana: large USDC, USDT and wrapped SOL transfers, read from the newest
+//!   transactions of each token. Needs your own RPC (`SOLANA_RPC_URL`, or
+//!   `ALCHEMY_API_KEY` with Solana enabled), because the free public RPC refuses
+//!   the volume; without one the chain is reported as turned off.
+//! * Bitcoin: large transactions from Blockchair when `BLOCKCHAIR_API_KEY` is
+//!   set, otherwise from the newest block on blockchain.info, which needs no key.
 //!
 //! Direction labels ("exchange inflow" / "exchange outflow") are only assigned
 //! when one side is in a small built in list of well known exchange wallets.
@@ -74,6 +80,11 @@ pub struct WhaleStore {
     last_blocks: Mutex<HashMap<&'static str, u64>>,
     evm_gate: Gate,
     bitcoin_gate: Gate,
+    solana_gate: Gate,
+    /// Solana signatures already read, so each scan only fetches new transactions.
+    solana_seen: Mutex<HashSet<String>>,
+    /// The newest Bitcoin block read from blockchain.info, so a block is read once.
+    bitcoin_block: Mutex<Option<String>>,
 }
 
 impl WhaleStore {
@@ -89,8 +100,7 @@ impl WhaleStore {
                 ok: false,
                 last_block: None,
                 last_poll: None,
-                note: "Not available yet. A reliable Solana feed needs a dedicated RPC provider."
-                    .into(),
+                note: SOLANA_OFF_NOTE.into(),
             },
         );
         Self {
@@ -102,6 +112,12 @@ impl WhaleStore {
             evm_gate: Gate::new(Duration::from_secs(15), Duration::from_secs(10)),
             // The free Blockchair tier allows roughly one request a minute.
             bitcoin_gate: Gate::new(Duration::from_secs(90), Duration::from_secs(60)),
+            solana_gate: Gate::new(
+                Duration::from_secs(SOLANA_POLL_SECS),
+                Duration::from_secs(30),
+            ),
+            solana_seen: Mutex::new(HashSet::new()),
+            bitcoin_block: Mutex::new(None),
         }
     }
 
@@ -120,8 +136,9 @@ impl WhaleStore {
             .insert(chain, block);
     }
 
-    /// Records a failed scan while keeping what is known about the chain.
-    fn mark_failed(&self, chain: &str, name: &str, error: &str) {
+    /// Records a failed scan while keeping what is known about the chain. `hint`
+    /// says, in plain words, what setting would fix it.
+    fn mark_failed(&self, chain: &str, name: &str, error: &str, hint: Option<&str>) {
         let mut status = self
             .status
             .read()
@@ -137,12 +154,10 @@ impl WhaleStore {
                 last_poll: None,
                 note: String::new(),
             });
+        status.supported = true;
         status.ok = false;
         status.last_poll = Some(Utc::now());
-        status.note = format!(
-            "Last poll failed: {}",
-            error.chars().take(120).collect::<String>()
-        );
+        status.note = failure_note(error, hint);
         self.set_status(status);
     }
 
@@ -447,8 +462,10 @@ pub(crate) const CHAINS: &[ChainSpec] = &[
         explorer_tx: "https://arbiscan.io/tx/",
         poll_secs: 20,
         native_blocks: 0,
-        log_range: 1200,
-        lookback: 600,
+        // About two and a half minutes of chain. Free public nodes treat a wider
+        // `eth_getLogs` window as an archive request and refuse it.
+        log_range: 600,
+        lookback: 240,
         tokens: ARB_TOKENS,
     },
 ];
@@ -829,24 +846,81 @@ pub fn parse_blockchair(raw: &str, btc_usd: f64, min_usd: f64) -> Vec<WhaleEvent
         .collect()
 }
 
-async fn poll_bitcoin_once(state: &Arc<AppState>) -> std::result::Result<usize, String> {
-    let btc = price_of(state, PriceRef::Ticker("BTCUSDT")).ok_or("waiting for a BTC price")?;
-    let min_usd = state.config.whale_min_usd;
+/// Large transactions in one block as blockchain.info serves it
+/// (`/rawblock/{hash}`). The first transaction pays the miner and is skipped.
+pub fn parse_blockchain_info_block(block: &Value, btc_usd: f64, min_usd: f64) -> Vec<WhaleEvent> {
+    let height = block.get("height").and_then(|h| h.as_u64());
+    let block_time = block.get("time").and_then(|t| t.as_i64());
+    let Some(txs) = block.get("tx").and_then(|t| t.as_array()) else {
+        return vec![];
+    };
+    txs.iter()
+        .skip(1)
+        .filter_map(|tx| {
+            let hash = tx.get("hash")?.as_str()?;
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            let sats: f64 = tx
+                .get("out")?
+                .as_array()?
+                .iter()
+                .filter_map(|o| o.get("value").and_then(|v| v.as_f64()))
+                .sum();
+            let amount = sats / 1e8;
+            let value_usd = amount * btc_usd;
+            if !value_usd.is_finite() || value_usd < min_usd {
+                return None;
+            }
+            let ts = tx
+                .get("time")
+                .and_then(|t| t.as_i64())
+                .or(block_time)
+                .map(|t| t * 1000)
+                .unwrap_or_else(|| Utc::now().timestamp_millis());
+            Some(WhaleEvent {
+                id: format!("bitcoin:{hash}"),
+                chain: "bitcoin".into(),
+                chain_name: "Bitcoin".into(),
+                asset: "BTC".into(),
+                amount,
+                value_usd,
+                from: None,
+                to: None,
+                from_label: None,
+                to_label: None,
+                kind: "transfer",
+                explorer_url: format!("https://mempool.space/tx/{hash}"),
+                tx_hash: hash.to_string(),
+                block: height,
+                timestamp: ts,
+            })
+        })
+        .collect()
+}
+
+async fn poll_blockchair(
+    state: &Arc<AppState>,
+    key: &str,
+    btc: f64,
+    min_usd: f64,
+) -> std::result::Result<usize, String> {
     let min_sats = ((min_usd / btc) * 1e8).floor().max(1.0);
     let url = format!("{}/bitcoin/transactions", state.config.blockchair_base);
-    let mut query = vec![
+    let query = [
         ("q", format!("output_total({min_sats}..)")),
         ("s", "time(desc)".to_string()),
         ("limit", "40".to_string()),
+        ("key", key.to_string()),
     ];
-    if let Some(k) = &state.config.blockchair_api_key {
-        query.push(("key", k.clone()));
-    }
     let v: Value = state
         .up
         .get_json_with("blockchair", &url, &query, &[])
         .await
         .map_err(|e| e.to_string())?;
+    if v.get("data").and_then(|d| d.as_array()).is_none() {
+        return Err("Blockchair sent no transaction list".into());
+    }
     let events = parse_blockchair(&v.to_string(), btc, min_usd);
     state.whales.set_status(ChainStatus {
         chain: "bitcoin".into(),
@@ -862,13 +936,387 @@ async fn poll_bitcoin_once(state: &Arc<AppState>) -> std::result::Result<usize, 
     Ok(state.whales.push(events))
 }
 
+/// Reads the newest Bitcoin block from blockchain.info, which needs no key. A
+/// block is read once; later scans only check whether a newer one exists.
+async fn poll_blockchain_info(
+    state: &Arc<AppState>,
+    btc: f64,
+    min_usd: f64,
+    blockchair_failed: bool,
+) -> std::result::Result<usize, String> {
+    let base = state.config.blockchain_info_base.trim_end_matches('/');
+    let latest: Value = state
+        .up
+        .get_json("blockchain-info", &format!("{base}/latestblock"))
+        .await
+        .map_err(|e| e.to_string())?;
+    let hash = latest
+        .get("hash")
+        .and_then(|h| h.as_str())
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("blockchain.info sent no block hash")?
+        .to_string();
+    let height = latest.get("height").and_then(|h| h.as_u64());
+    let already = state
+        .whales
+        .bitcoin_block
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(hash.as_str());
+    let added = if already {
+        0
+    } else {
+        let block: Value = state
+            .up
+            .get_json("blockchain-info", &format!("{base}/rawblock/{hash}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let events = parse_blockchain_info_block(&block, btc, min_usd);
+        *state
+            .whales
+            .bitcoin_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hash);
+        state.whales.push(events)
+    };
+    state.whales.set_status(ChainStatus {
+        chain: "bitcoin".into(),
+        name: "Bitcoin".into(),
+        supported: true,
+        ok: true,
+        last_block: height,
+        last_poll: Some(Utc::now()),
+        note: if blockchair_failed {
+            "Blockchair refused its key, so large transactions come from the newest block on blockchain.info; wallet addresses are not included".into()
+        } else {
+            "Large transactions (total outputs) in the newest block, from blockchain.info; wallet addresses are not included. Set BLOCKCHAIR_API_KEY for a wider view.".into()
+        },
+    });
+    Ok(added)
+}
+
+async fn poll_bitcoin_once(state: &Arc<AppState>) -> std::result::Result<usize, String> {
+    let btc = price_of(state, PriceRef::Ticker("BTCUSDT")).ok_or("waiting for a BTC price")?;
+    let min_usd = state.config.whale_min_usd;
+    let Some(key) = state.config.blockchair_api_key.as_deref() else {
+        return poll_blockchain_info(state, btc, min_usd, false).await;
+    };
+    match poll_blockchair(state, key, btc, min_usd).await {
+        Ok(added) => Ok(added),
+        Err(blockchair) => {
+            tracing::warn!("blockchair failed, reading blockchain.info instead: {blockchair}");
+            poll_blockchain_info(state, btc, min_usd, true)
+                .await
+                .map_err(|e| {
+                    format!("Blockchair failed ({blockchair}), then blockchain.info failed ({e})")
+                })
+        }
+    }
+}
+
+// ── Solana (SPL token transfers) ─────────────────────────────────────────────
+
+const SOLANA_POLL_SECS: u64 = 20;
+/// Newest transactions read per token on each scan. Busy tokens move faster
+/// than this, so the Solana feed is a rolling sample of the largest transfers,
+/// not every one.
+const SOLANA_SIGNATURES_PER_TOKEN: usize = 25;
+/// Transactions fetched at once.
+const SOLANA_FETCH_CONCURRENCY: usize = 6;
+const SOLANA_OFF_NOTE: &str = "Turned off. Set SOLANA_RPC_URL to your own Solana RPC (for example a free Helius endpoint), or ALCHEMY_API_KEY with Solana enabled, to turn it on.";
+
+pub(crate) struct SolanaToken {
+    pub(crate) symbol: &'static str,
+    pub(crate) mint: &'static str,
+    pub(crate) price: PriceRef,
+}
+
+pub(crate) const SOLANA_TOKENS: &[SolanaToken] = &[
+    SolanaToken {
+        symbol: "USDC",
+        mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        price: PriceRef::Stable,
+    },
+    SolanaToken {
+        symbol: "USDT",
+        mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        price: PriceRef::Stable,
+    },
+    SolanaToken {
+        symbol: "WSOL",
+        mint: "So11111111111111111111111111111111111111112",
+        price: PriceRef::Ticker("SOLUSDT"),
+    },
+];
+
+/// Adds each owner's change in one token's balance from a list of
+/// `preTokenBalances` or `postTokenBalances`, signed by `sign`.
+fn add_token_balances(list: Option<&Value>, mint: &str, sign: f64, out: &mut HashMap<String, f64>) {
+    for b in list.and_then(|l| l.as_array()).into_iter().flatten() {
+        if b.get("mint").and_then(|m| m.as_str()) != Some(mint) {
+            continue;
+        }
+        let Some(owner) = b.get("owner").and_then(|o| o.as_str()) else {
+            continue;
+        };
+        let ui = b.get("uiTokenAmount");
+        let raw = ui
+            .and_then(|u| u.get("amount"))
+            .and_then(|a| a.as_str())
+            .and_then(|a| a.parse::<f64>().ok());
+        let decimals = ui.and_then(|u| u.get("decimals")).and_then(|d| d.as_i64());
+        if let (Some(raw), Some(decimals)) = (raw, decimals) {
+            *out.entry(owner.to_string()).or_insert(0.0) +=
+                sign * raw / 10f64.powi(decimals as i32);
+        }
+    }
+}
+
+/// Reads the largest movement of one token in a parsed Solana transaction: the
+/// owner whose balance grew most is the receiver, the one whose balance fell
+/// most is the sender. Failed transactions and small moves are skipped.
+pub(crate) fn decode_solana_transfer(
+    token: &SolanaToken,
+    signature: &str,
+    tx: &Value,
+    usd_price: f64,
+    min_usd: f64,
+) -> Option<WhaleEvent> {
+    let meta = tx.get("meta")?;
+    if meta.get("err").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    let mut deltas: HashMap<String, f64> = HashMap::new();
+    add_token_balances(meta.get("preTokenBalances"), token.mint, -1.0, &mut deltas);
+    add_token_balances(meta.get("postTokenBalances"), token.mint, 1.0, &mut deltas);
+    let by_delta = |a: &&(&String, &f64), b: &&(&String, &f64)| a.1.total_cmp(b.1);
+    let entries: Vec<(&String, &f64)> = deltas.iter().collect();
+    let (to, received) = entries.iter().max_by(by_delta)?;
+    let amount = **received;
+    if amount <= 0.0 {
+        return None;
+    }
+    let from = entries
+        .iter()
+        .min_by(by_delta)
+        .filter(|(_, d)| **d < 0.0)
+        .map(|(o, _)| (*o).clone());
+    let value_usd = amount * usd_price;
+    if !value_usd.is_finite() || value_usd < min_usd {
+        return None;
+    }
+    let timestamp = tx
+        .get("blockTime")
+        .and_then(|t| t.as_i64())
+        .map(|t| t * 1000)
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    Some(WhaleEvent {
+        id: format!("solana:{signature}:{}", token.symbol),
+        chain: "solana".into(),
+        chain_name: "Solana".into(),
+        asset: token.symbol.to_string(),
+        amount,
+        value_usd,
+        from,
+        to: Some((*to).clone()),
+        from_label: None,
+        to_label: None,
+        kind: "transfer",
+        explorer_url: format!("https://solscan.io/tx/{signature}"),
+        tx_hash: signature.to_string(),
+        block: tx.get("slot").and_then(|s| s.as_u64()),
+        timestamp,
+    })
+}
+
+/// A Solana signature is base58 text of 64 to 88 characters.
+fn is_solana_signature(s: &str) -> bool {
+    (64..=88).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() && !matches!(c, '0' | 'O' | 'I' | 'l'))
+}
+
+async fn poll_solana_once(state: &Arc<AppState>, url: &str) -> std::result::Result<usize, String> {
+    let min_usd = state.config.whale_min_usd;
+    // Newest signatures of each token, skipping failed and already read ones.
+    let lists = futures_util::future::join_all(SOLANA_TOKENS.iter().map(|t| async move {
+        let r = rpc(
+            state,
+            "solana-whales",
+            url,
+            "getSignaturesForAddress",
+            json!([t.mint, { "limit": SOLANA_SIGNATURES_PER_TOKEN, "commitment": "confirmed" }]),
+        )
+        .await;
+        (t, r)
+    }))
+    .await;
+    let mut errors: Vec<String> = Vec::new();
+    let mut wanted: Vec<(&'static SolanaToken, String)> = Vec::new();
+    let mut newest_slot: Option<u64> = None;
+    {
+        let seen = state
+            .whales
+            .solana_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (token, result) in lists {
+            let rows = match result {
+                Ok(v) => v.as_array().cloned().unwrap_or_default(),
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            for row in rows {
+                if row.get("err").is_some_and(|e| !e.is_null()) {
+                    continue;
+                }
+                if let Some(slot) = row.get("slot").and_then(|s| s.as_u64()) {
+                    newest_slot = Some(newest_slot.map_or(slot, |n| n.max(slot)));
+                }
+                let Some(sig) = row.get("signature").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                if is_solana_signature(sig) && !seen.contains(&format!("{}:{sig}", token.symbol)) {
+                    wanted.push((token, sig.to_string()));
+                }
+            }
+        }
+    }
+    if errors.len() == SOLANA_TOKENS.len() {
+        return Err(errors.swap_remove(0));
+    }
+
+    // A few transactions at a time, to stay inside free RPC plans' rate limits.
+    let mut fetched: Vec<(
+        &'static SolanaToken,
+        String,
+        std::result::Result<Value, String>,
+    )> = Vec::with_capacity(wanted.len());
+    for chunk in wanted.chunks(SOLANA_FETCH_CONCURRENCY) {
+        let calls: Vec<_> = chunk
+            .iter()
+            .map(|(_, sig)| {
+                rpc(
+                    state,
+                    "solana-whales",
+                    url,
+                    "getTransaction",
+                    json!([sig, {
+                        "encoding": "jsonParsed",
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0,
+                    }]),
+                )
+            })
+            .collect();
+        let results = futures_util::future::join_all(calls).await;
+        for ((token, sig), result) in chunk.iter().zip(results) {
+            fetched.push((*token, sig.clone(), result));
+        }
+    }
+
+    let tried = fetched.len();
+    let mut read = 0usize;
+    let mut events: Vec<WhaleEvent> = Vec::new();
+    {
+        let mut seen = state
+            .whales
+            .solana_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.len() > MAX_EVENTS * 4 {
+            seen.clear();
+        }
+        for (token, sig, result) in fetched {
+            let Ok(tx) = result else { continue };
+            read += 1;
+            seen.insert(format!("{}:{sig}", token.symbol));
+            let Some(price) = price_of(state, token.price) else {
+                continue;
+            };
+            if let Some(ev) = decode_solana_transfer(token, &sig, &tx, price, min_usd) {
+                events.push(ev);
+            }
+        }
+    }
+    if tried > 0 && read == 0 {
+        return Err("the Solana RPC answered with no transactions".into());
+    }
+
+    state.whales.set_status(ChainStatus {
+        chain: "solana".into(),
+        name: "Solana".into(),
+        supported: true,
+        ok: true,
+        last_block: newest_slot,
+        last_poll: Some(Utc::now()),
+        note: format!(
+            "Transfers of {} from the newest {SOLANA_SIGNATURES_PER_TOKEN} transactions of each token per scan",
+            SOLANA_TOKENS
+                .iter()
+                .map(|t| t.symbol)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    });
+    Ok(state.whales.push(events))
+}
+
+/// Scans Solana and records the outcome. Returns true on success.
+async fn poll_solana(state: &Arc<AppState>, url: &str) -> bool {
+    match poll_solana_once(state, url).await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("solana whale poll failed: {e}");
+            state
+                .whales
+                .mark_failed("solana", "Solana", &e, failure_hint(state, "solana"));
+            false
+        }
+    }
+}
+
+// ── Failure notes ────────────────────────────────────────────────────────────
+
+/// The note shown for a failed scan: the provider's error, cut short, then
+/// what to change. Errors never carry the RPC address, so no key leaks here.
+fn failure_note(error: &str, hint: Option<&str>) -> String {
+    let error: String = error.chars().take(120).collect();
+    match hint {
+        Some(h) => format!("Last poll failed: {error}. {h}"),
+        None => format!("Last poll failed: {error}"),
+    }
+}
+
+/// Which setting would fix a failed chain, when one would.
+fn failure_hint(state: &AppState, chain: &str) -> Option<&'static str> {
+    match chain {
+        "arbitrum" if state.config.arbitrum_rpc_public => Some(
+            "The free public Arbitrum RPC limits these requests. Set ARBITRUM_RPC_URL to your own Arbitrum RPC.",
+        ),
+        "arbitrum" => Some("Check the RPC in ARBITRUM_RPC_URL."),
+        "bitcoin" if state.config.blockchair_api_key.is_none() => {
+            Some("Set BLOCKCHAIR_API_KEY to add Blockchair as a second source.")
+        }
+        "solana" => Some(
+            "Check the RPC in SOLANA_RPC_URL, or that Solana is enabled on the Alchemy app behind ALCHEMY_API_KEY.",
+        ),
+        _ => None,
+    }
+}
+
 /// Scans one EVM chain and records the outcome. Returns true on success.
 async fn poll_chain(state: &Arc<AppState>, spec: &'static ChainSpec) -> bool {
     match poll_evm_once(state, spec).await {
         Ok(_) => true,
         Err(e) => {
             tracing::warn!("{} whale poll failed: {e}", spec.key);
-            state.whales.mark_failed(spec.key, spec.name, &e);
+            state
+                .whales
+                .mark_failed(spec.key, spec.name, &e, failure_hint(state, spec.key));
             false
         }
     }
@@ -880,7 +1328,9 @@ async fn poll_bitcoin(state: &Arc<AppState>) -> bool {
         Ok(_) => true,
         Err(e) => {
             tracing::warn!("bitcoin whale poll failed: {e}");
-            state.whales.mark_failed("bitcoin", "Bitcoin", &e);
+            state
+                .whales
+                .mark_failed("bitcoin", "Bitcoin", &e, failure_hint(state, "bitcoin"));
             false
         }
     }
@@ -901,6 +1351,15 @@ pub async fn ensure_fresh(state: &Arc<AppState>) {
             results.into_iter().any(|ok| ok)
         }),
         state.whales.bitcoin_gate.ensure(|| poll_bitcoin(state)),
+        async {
+            if let Some(url) = state.config.solana_whale_rpc.as_deref() {
+                state
+                    .whales
+                    .solana_gate
+                    .ensure(|| poll_solana(state, url))
+                    .await;
+            }
+        },
     );
 }
 
@@ -913,6 +1372,17 @@ pub fn spawn_pollers(state: Arc<AppState>) {
             loop {
                 poll_chain(&st, spec).await;
                 tokio::time::sleep(Duration::from_secs(spec.poll_secs)).await;
+            }
+        });
+    }
+
+    if let Some(url) = state.config.solana_whale_rpc.clone() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            loop {
+                poll_solana(&st, &url).await;
+                tokio::time::sleep(Duration::from_secs(SOLANA_POLL_SECS)).await;
             }
         });
     }
@@ -1165,5 +1635,103 @@ mod tests {
             .map(|e| e.id.clone())
             .collect();
         assert_eq!(ids, vec!["b", "c", "a"]);
+    }
+
+    fn token_balance(owner: &str, mint: &str, raw: &str, decimals: i64) -> Value {
+        json!({ "accountIndex": 1, "mint": mint, "owner": owner,
+            "uiTokenAmount": { "amount": raw, "decimals": decimals } })
+    }
+
+    #[test]
+    fn decodes_a_large_solana_usdc_transfer() {
+        let usdc = &SOLANA_TOKENS[0];
+        let tx = json!({
+            "slot": 300_000_000u64,
+            "blockTime": 1_797_000_000i64,
+            "meta": {
+                "err": null,
+                "preTokenBalances": [
+                    token_balance("Sender111", usdc.mint, "900000000000", 6),
+                    token_balance("Receiver1", usdc.mint, "0", 6),
+                    token_balance("Other1111", SOLANA_TOKENS[1].mint, "5", 6),
+                ],
+                "postTokenBalances": [
+                    token_balance("Sender111", usdc.mint, "650000000000", 6),
+                    token_balance("Receiver1", usdc.mint, "250000000000", 6),
+                    token_balance("Other1111", SOLANA_TOKENS[1].mint, "999999999999", 6),
+                ],
+            }
+        });
+        let ev = decode_solana_transfer(usdc, "sig", &tx, 1.0, 100_000.0).unwrap();
+        assert_eq!(ev.amount, 250_000.0);
+        assert_eq!(ev.value_usd, 250_000.0);
+        assert_eq!(ev.from.as_deref(), Some("Sender111"));
+        assert_eq!(ev.to.as_deref(), Some("Receiver1"));
+        assert_eq!(ev.asset, "USDC");
+        assert_eq!(ev.chain, "solana");
+        assert_eq!(ev.block, Some(300_000_000));
+        assert_eq!(ev.timestamp, 1_797_000_000_000);
+        assert_eq!(ev.id, "solana:sig:USDC");
+        assert_eq!(ev.explorer_url, "https://solscan.io/tx/sig");
+    }
+
+    #[test]
+    fn small_and_failed_solana_transfers_are_ignored() {
+        let usdc = &SOLANA_TOKENS[0];
+        let small = json!({ "meta": { "err": null,
+            "preTokenBalances": [token_balance("A", usdc.mint, "5000000", 6)],
+            "postTokenBalances": [token_balance("A", usdc.mint, "0", 6), token_balance("B", usdc.mint, "5000000", 6)] } });
+        assert!(decode_solana_transfer(usdc, "s", &small, 1.0, 100_000.0).is_none());
+        let failed = json!({ "meta": { "err": { "InstructionError": [0, "Custom"] },
+            "preTokenBalances": [],
+            "postTokenBalances": [token_balance("B", usdc.mint, "900000000000", 6)] } });
+        assert!(decode_solana_transfer(usdc, "s", &failed, 1.0, 100_000.0).is_none());
+    }
+
+    #[test]
+    fn solana_signatures_are_checked() {
+        let good = "5".repeat(87);
+        assert!(is_solana_signature(&good));
+        assert!(!is_solana_signature("short"));
+        assert!(!is_solana_signature(&"0".repeat(87)), "0 is not base58");
+        assert!(!is_solana_signature(&format!("{}/", "5".repeat(86))));
+    }
+
+    #[test]
+    fn bitcoin_block_skips_the_miner_payout_and_small_transactions() {
+        let h = |c: char| c.to_string().repeat(64);
+        let block = json!({
+            "height": 900_000u64,
+            "time": 1_797_000_000i64,
+            "tx": [
+                { "hash": h('0'), "out": [{ "value": 400_000_000u64 }] },
+                { "hash": h('a'), "time": 1_797_000_100i64, "out": [{ "value": 150_000_000u64 }, { "value": 50_000_000u64 }] },
+                { "hash": h('b'), "out": [{ "value": 1_000u64 }] },
+                { "hash": "not-a-hash", "out": [{ "value": 900_000_000u64 }] },
+            ]
+        });
+        let events = parse_blockchain_info_block(&block, 100_000.0, 100_000.0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].amount, 2.0);
+        assert_eq!(events[0].value_usd, 200_000.0);
+        assert_eq!(events[0].block, Some(900_000));
+        assert_eq!(events[0].timestamp, 1_797_000_100_000);
+        assert_eq!(events[0].id, format!("bitcoin:{}", h('a')));
+    }
+
+    #[test]
+    fn failure_notes_say_what_to_set() {
+        assert_eq!(failure_note("http 403", None), "Last poll failed: http 403");
+        let long = "x".repeat(500);
+        let note = failure_note(&long, Some("Set ARBITRUM_RPC_URL."));
+        assert!(note.ends_with(". Set ARBITRUM_RPC_URL."));
+        assert!(note.len() < 200);
+    }
+
+    #[test]
+    fn every_chain_scans_its_whole_first_window() {
+        for spec in CHAINS {
+            assert!(spec.lookback <= spec.log_range, "{}", spec.key);
+        }
     }
 }

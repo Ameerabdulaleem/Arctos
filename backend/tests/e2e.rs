@@ -467,6 +467,9 @@ fn test_config(base: &str) -> Config {
         *rpc = format!("{base}/rpc");
     }
     cfg.blockchair_base = format!("{base}/blockchair");
+    cfg.blockchair_api_key = None;
+    cfg.blockchain_info_base = format!("{base}/btcinfo");
+    cfg.solana_whale_rpc = None;
     cfg.jupiter_base = format!("{base}/jup");
     cfg.magiceden_base = format!("{base}/me");
     cfg.alchemy_api_key = None;
