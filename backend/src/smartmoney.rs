@@ -417,6 +417,20 @@ fn grade_rank(g: &str) -> u8 {
 }
 
 /// Grades every wallet seen across the pools. Only wallets in profit are kept.
+/// The price a wallet's remaining tokens can really be valued at. Selling into a pool can
+/// pay out at most its quote side, about half its liquidity, so a holding worth more than
+/// that at the quoted price is valued at what the pool could pay. Without this a wallet
+/// sitting on a large bag of a thin token shows millions in profit it could never take.
+pub fn exit_price(p: &Position, token: &SniperToken) -> f64 {
+    let left = p.bought_qty - p.sold_qty.min(p.bought_qty);
+    let cap = (token.liquidity_usd / 2.0).max(0.0);
+    if left > 0.0 && left * token.price_usd > cap {
+        cap / left
+    } else {
+        token.price_usd
+    }
+}
+
 pub fn rank_wallets(
     chain: &str,
     pools: &[(SniperToken, HashMap<String, Position>)],
@@ -424,7 +438,8 @@ pub fn rank_wallets(
     let mut by: HashMap<&str, Vec<WalletPosition>> = HashMap::new();
     for (token, wallets) in pools {
         for (wallet, p) in wallets {
-            let r = p.value(token.price_usd);
+            let price = exit_price(p, token);
+            let r = p.value(price);
             if !r.pnl_usd.is_finite() {
                 continue;
             }
@@ -438,7 +453,7 @@ pub fn rank_wallets(
                 roi_pct: r.roi_pct,
                 entry_price: r.entry_price,
                 multiple: if r.entry_price > 0.0 {
-                    token.price_usd / r.entry_price
+                    price / r.entry_price
                 } else {
                     0.0
                 },
@@ -873,6 +888,23 @@ mod tests {
         for s in ["MOON", "SOLAMA", "ELSA", "WIF", "BUSDOG"] {
             assert!(!is_quote(s), "{s}");
         }
+    }
+
+    #[test]
+    fn values_a_large_bag_at_what_the_pool_could_pay() {
+        // 1,000,000 tokens bought for $1,000, now quoted at $1 each, in a pool with $50k
+        // of liquidity: the bag can only be sold for about $25k, not $1M.
+        let t = token("BAG", 1.0, 99_900.0, 50_000.0);
+        let trades = vec![trade("w1", true, 1_000.0, 1_000_000.0, 1)];
+        let pos = positions(&trades);
+        let p = &pos["w1"];
+        let price = exit_price(p, &t);
+        let v = p.value(price);
+        assert!((v.pnl_usd - 24_000.0).abs() < 1e-6, "pnl {}", v.pnl_usd);
+        // A small holding keeps the quoted price.
+        let small = vec![trade("w2", true, 1_000.0, 1_000.0, 1)];
+        let pos = positions(&small);
+        assert_eq!(exit_price(&pos["w2"], &t), 1.0);
     }
 
     #[test]
