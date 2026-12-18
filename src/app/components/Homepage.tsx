@@ -368,7 +368,7 @@ export function Homepage({ onLaunch, onOpenWaitlist, onOpenWallet }: Props) {
               Arctos pulls prices, order books, on chain transfers, new token launches and headlines into a single screen, so you can see what is moving and why.
             </p>
             <p className="mt-4 text-lg leading-relaxed text-zinc-400">
-              Trading in Arctos is paper trading for now. You can test ideas against live prices, keep a trade book, and ask the assistant for a second opinion without risking funds.
+              Practise with paper money against live prices, or swap for real from your own wallet in the Trading Terminal. Keep a trade book and ask the assistant for a second opinion. Arctos never holds your funds or keys.
             </p>
             <button onClick={() => onLaunch()} className="btn btn-primary btn-lg mt-7">Get started</button>
           </div>
