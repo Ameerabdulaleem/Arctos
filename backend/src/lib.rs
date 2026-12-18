@@ -235,6 +235,19 @@ struct DataCounts {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
+    // On demand, each instance only holds what its own requests fetched, so a fresh one
+    // would report zero coins, headlines and transfers. Warm the shared caches first (the
+    // gates make this a no op when they are fresh), and never wait more than a few seconds.
+    if state.config.on_demand {
+        let _ = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                market::ensure_fresh(&state),
+                news::ensure_fresh(&state),
+                whales::ensure_fresh(&state),
+            )
+        })
+        .await;
+    }
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         mode: if state.config.on_demand {
