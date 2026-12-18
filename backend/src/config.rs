@@ -61,7 +61,16 @@ pub struct Config {
     pub bsc_rpc: String,
     pub base_rpc: String,
     pub arbitrum_rpc: String,
+    /// True when Arbitrum is read from the free public node (no `ARBITRUM_RPC_URL`).
+    pub arbitrum_rpc_public: bool,
     pub solana_rpc: String,
+    /// The Solana RPC the whale tracker reads: `SOLANA_RPC_URL`, else Alchemy's
+    /// Solana endpoint when `ALCHEMY_API_KEY` is set. None leaves the feed off,
+    /// because the free public RPC refuses the volume it needs. Server side only.
+    pub solana_whale_rpc: Option<String>,
+    /// blockchain.info, which serves whole Bitcoin blocks without a key. Used
+    /// for Bitcoin whales when Blockchair has no key or refuses one.
+    pub blockchain_info_base: String,
     /// Jupiter's token list, used to name and price Solana tokens.
     pub jupiter_base: String,
     /// Optional Alchemy key: every token and NFT in EVM wallets. Server side only.
@@ -105,6 +114,18 @@ fn var(key: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Alchemy's JSON-RPC address for one network. The key goes in the path, so
+/// anything but letters, digits, `-` and `_` is refused rather than allowed to
+/// change where the request goes.
+pub(crate) fn alchemy_rpc_url(network: &str, key: Option<&str>) -> Option<String> {
+    let key = key?;
+    let safe = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    safe.then(|| format!("https://{network}.g.alchemy.com/v2/{key}"))
 }
 
 fn var_or(key: &str, default: &str) -> String {
@@ -219,7 +240,12 @@ impl Config {
                 "ARBITRUM_RPC_URL",
                 "https://arbitrum-one-rpc.publicnode.com",
             ),
+            arbitrum_rpc_public: var("ARBITRUM_RPC_URL").is_none(),
             solana_rpc: var_or("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"),
+            solana_whale_rpc: var("SOLANA_RPC_URL").or_else(|| {
+                alchemy_rpc_url("solana-mainnet", var("ALCHEMY_API_KEY").as_deref())
+            }),
+            blockchain_info_base: var_or("BLOCKCHAIN_INFO_BASE", "https://blockchain.info"),
             jupiter_base: var_or("JUPITER_BASE", "https://lite-api.jup.ag"),
             alchemy_api_key: var("ALCHEMY_API_KEY"),
             alchemy_base: var_or("ALCHEMY_BASE", "https://api.g.alchemy.com/data/v1"),
@@ -351,6 +377,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alchemy_urls_only_take_plain_keys() {
+        assert_eq!(
+            alchemy_rpc_url("solana-mainnet", Some("abc_DEF-123")).as_deref(),
+            Some("https://solana-mainnet.g.alchemy.com/v2/abc_DEF-123")
+        );
+        assert_eq!(alchemy_rpc_url("solana-mainnet", None), None);
+        assert_eq!(alchemy_rpc_url("solana-mainnet", Some("")), None);
+        assert_eq!(alchemy_rpc_url("solana-mainnet", Some("a/../b")), None);
+        assert_eq!(alchemy_rpc_url("solana-mainnet", Some("k?x=1")), None);
+        assert_eq!(
+            alchemy_rpc_url("solana-mainnet", Some("k@evil.example")),
+            None
+        );
+    }
 
     #[test]
     fn origin_rules() {
