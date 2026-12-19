@@ -14,6 +14,9 @@ use serde::{de::DeserializeOwned, Serialize};
 use crate::error::AppError;
 
 const MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
+/// The cap for the few sources that are known to send large documents, such as a whole
+/// Bitcoin block from blockchain.info, which is often well over 8 MB as JSON.
+pub const LARGE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum UpstreamError {
@@ -155,6 +158,15 @@ impl Upstream {
         source: &str,
         req: reqwest::RequestBuilder,
     ) -> Result<bytes_like::Body, UpstreamError> {
+        self.send_capped(source, req, MAX_BODY_BYTES).await
+    }
+
+    async fn send_capped(
+        &self,
+        source: &str,
+        req: reqwest::RequestBuilder,
+        max_bytes: u64,
+    ) -> Result<bytes_like::Body, UpstreamError> {
         let started = Instant::now();
         let result = async {
             let resp = req
@@ -163,7 +175,7 @@ impl Upstream {
                 .map_err(|e| UpstreamError::Network(strip_url(&e)))?;
             let status = resp.status();
             if let Some(len) = resp.content_length() {
-                if len > MAX_BODY_BYTES {
+                if len > max_bytes {
                     return Err(UpstreamError::TooLarge);
                 }
             }
@@ -171,7 +183,7 @@ impl Upstream {
                 .bytes()
                 .await
                 .map_err(|e| UpstreamError::Network(strip_url(&e)))?;
-            if bytes.len() as u64 > MAX_BODY_BYTES {
+            if bytes.len() as u64 > max_bytes {
                 return Err(UpstreamError::TooLarge);
             }
             if !status.is_success() {
@@ -234,6 +246,20 @@ impl Upstream {
             req = req.header(*k, *v);
         }
         let body = self.send(source, req).await?;
+        serde_json::from_slice(&body.0).map_err(|e| UpstreamError::Parse(e.to_string()))
+    }
+
+    /// Like `get_json`, for a source known to send a large document. The body may be up to
+    /// `max_bytes` and the request may take up to `timeout`.
+    pub async fn get_json_large<T: DeserializeOwned>(
+        &self,
+        source: &str,
+        url: &str,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<T, UpstreamError> {
+        let req = self.client.get(url).timeout(timeout);
+        let body = self.send_capped(source, req, max_bytes).await?;
         serde_json::from_slice(&body.0).map_err(|e| UpstreamError::Parse(e.to_string()))
     }
 

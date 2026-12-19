@@ -846,35 +846,63 @@ pub fn parse_blockchair(raw: &str, btc_usd: f64, min_usd: f64) -> Vec<WhaleEvent
         .collect()
 }
 
-/// Large transactions in one block as blockchain.info serves it
-/// (`/rawblock/{hash}`). The first transaction pays the miner and is skipped.
-pub fn parse_blockchain_info_block(block: &Value, btc_usd: f64, min_usd: f64) -> Vec<WhaleEvent> {
-    let height = block.get("height").and_then(|h| h.as_u64());
-    let block_time = block.get("time").and_then(|t| t.as_i64());
-    let Some(txs) = block.get("tx").and_then(|t| t.as_array()) else {
-        return vec![];
-    };
-    txs.iter()
+/// A Bitcoin block as blockchain.info serves it (`/rawblock/{hash}`), with only the
+/// fields Arctos reads. Inputs, scripts and the rest are skipped while parsing, so a
+/// block of several thousand transactions never becomes one large JSON tree in memory.
+#[derive(Debug, Default, Deserialize)]
+pub struct RawBlock {
+    #[serde(default)]
+    height: Option<u64>,
+    #[serde(default)]
+    time: Option<i64>,
+    #[serde(default)]
+    tx: Vec<RawTx>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTx {
+    #[serde(default)]
+    hash: String,
+    #[serde(default)]
+    time: Option<i64>,
+    #[serde(default)]
+    out: Vec<RawOut>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawOut {
+    #[serde(default)]
+    value: Option<f64>,
+}
+
+/// How long blockchain.info may take to send a whole block.
+const RAWBLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Large transactions in one block. The first transaction pays the miner and is skipped.
+pub fn parse_blockchain_info_block(
+    block: &RawBlock,
+    btc_usd: f64,
+    min_usd: f64,
+) -> Vec<WhaleEvent> {
+    let height = block.height;
+    let block_time = block.time;
+    block
+        .tx
+        .iter()
         .skip(1)
         .filter_map(|tx| {
-            let hash = tx.get("hash")?.as_str()?;
+            let hash = tx.hash.as_str();
             if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
                 return None;
             }
-            let sats: f64 = tx
-                .get("out")?
-                .as_array()?
-                .iter()
-                .filter_map(|o| o.get("value").and_then(|v| v.as_f64()))
-                .sum();
+            let sats: f64 = tx.out.iter().filter_map(|o| o.value).sum();
             let amount = sats / 1e8;
             let value_usd = amount * btc_usd;
             if !value_usd.is_finite() || value_usd < min_usd {
                 return None;
             }
             let ts = tx
-                .get("time")
-                .and_then(|t| t.as_i64())
+                .time
                 .or(block_time)
                 .map(|t| t * 1000)
                 .unwrap_or_else(|| Utc::now().timestamp_millis());
@@ -967,9 +995,16 @@ async fn poll_blockchain_info(
     let added = if already {
         0
     } else {
-        let block: Value = state
+        // A whole block is often well over the usual 8 MB cap as JSON, so this one call
+        // gets a larger cap and more time.
+        let block: RawBlock = state
             .up
-            .get_json("blockchain-info", &format!("{base}/rawblock/{hash}"))
+            .get_json_large(
+                "blockchain-info",
+                &format!("{base}/rawblock/{hash}"),
+                crate::upstream::LARGE_BODY_BYTES,
+                RAWBLOCK_TIMEOUT,
+            )
             .await
             .map_err(|e| e.to_string())?;
         let events = parse_blockchain_info_block(&block, btc, min_usd);
@@ -1710,6 +1745,7 @@ mod tests {
                 { "hash": "not-a-hash", "out": [{ "value": 900_000_000u64 }] },
             ]
         });
+        let block: RawBlock = serde_json::from_value(block).unwrap();
         let events = parse_blockchain_info_block(&block, 100_000.0, 100_000.0);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].amount, 2.0);
@@ -1717,6 +1753,30 @@ mod tests {
         assert_eq!(events[0].block, Some(900_000));
         assert_eq!(events[0].timestamp, 1_797_000_100_000);
         assert_eq!(events[0].id, format!("bitcoin:{}", h('a')));
+    }
+
+    #[test]
+    fn bitcoin_block_reads_only_what_it_needs_from_a_full_block() {
+        // blockchain.info sends inputs, scripts and more for every transaction. They are
+        // skipped, and a missing field does not drop the block.
+        let h = |c: char| c.to_string().repeat(64);
+        let raw = format!(
+            r#"{{"hash":"{b}","ver":1,"height":900001,"time":1797000000,"n_tx":2,
+            "tx":[
+              {{"hash":"{c}","inputs":[{{"prev_out":{{"script":"00"}}}}],"out":[{{"value":312500000,"script":"76a9"}}]}},
+              {{"hash":"{a}","size":250,"inputs":[{{"witness":"ff","prev_out":{{"value":1}}}}],
+                "out":[{{"value":300000000,"spent":false,"script":"0014"}},{{"script":"6a"}}]}}
+            ]}}"#,
+            b = h('9'),
+            c = h('c'),
+            a = h('a'),
+        );
+        let block: RawBlock = serde_json::from_str(&raw).unwrap();
+        let events = parse_blockchain_info_block(&block, 100_000.0, 100_000.0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].amount, 3.0);
+        assert_eq!(events[0].block, Some(900_001));
+        assert_eq!(events[0].timestamp, 1_797_000_000_000);
     }
 
     #[test]
