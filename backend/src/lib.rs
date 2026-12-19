@@ -234,19 +234,25 @@ struct DataCounts {
     whale_events: usize,
 }
 
+/// How long the status call waits for caches to warm in on demand mode. A little over the
+/// upstream client timeout of 12 seconds.
+const STATUS_WARM_WAIT: Duration = Duration::from_secs(13);
+
 async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     // On demand, each instance only holds what its own requests fetched, so a fresh one
     // would report zero coins, headlines and transfers. Warm the shared caches first (the
-    // gates make this a no op when they are fresh), and never wait more than a few seconds.
+    // gates make this a no op when they are fresh). The refreshes run as their own tasks,
+    // so one slow provider never cancels the others: whatever is not done when the wait
+    // ends keeps going and is counted on the next call. The wait covers one upstream
+    // request timeout, so a single stalled feed does not leave a count at zero.
     if state.config.on_demand {
-        let _ = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(
-                market::ensure_fresh(&state),
-                news::ensure_fresh(&state),
-                whales::ensure_fresh(&state),
-            )
-        })
-        .await;
+        let (m, n, w) = (state.clone(), state.clone(), state.clone());
+        let tasks = [
+            tokio::spawn(async move { market::ensure_fresh(&m).await }),
+            tokio::spawn(async move { news::ensure_fresh(&n).await }),
+            tokio::spawn(async move { whales::ensure_fresh(&w).await }),
+        ];
+        let _ = tokio::time::timeout(STATUS_WARM_WAIT, futures_util::future::join_all(tasks)).await;
     }
     Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION"),
