@@ -4,6 +4,7 @@
 // most common ways to lose and ranks what is left.
 
 import type { FeedToken, Security, SniperToken } from '../services/sniperService';
+import { lpLockedOf } from './launchSnipe';
 
 export interface SmartVerdict {
   ok: boolean;
@@ -92,7 +93,8 @@ export function smartVerdict(t: SniperToken, security: Security | null | undefin
     if (sec.freezeActive === true) reasons.push('Freeze authority is still live');
     const top10 = feed?.top10Pct ?? sec.top10Pct ?? null;
     if (top10 != null && top10 > SMART_MAX_TOP10_PCT) reasons.push(`Top 10 wallets hold ${top10.toFixed(0)}%`);
-    if (!onCurve && sec.lpLockedPct != null && sec.lpLockedPct < SMART_MIN_LP_LOCKED_PCT) reasons.push(`Only ${sec.lpLockedPct.toFixed(0)}% of liquidity is burned or locked`);
+    const lp = lpLockedOf(t, sec);
+    if (!onCurve && lp != null && lp < SMART_MIN_LP_LOCKED_PCT) reasons.push(`Only ${lp.toFixed(0)}% of liquidity is burned or locked`);
   } else if (!(onCurve && feed?.score.checked)) {
     // Every token goes through a real contract check before it is bought, trending or not.
     reasons.push('Contract not checked yet');

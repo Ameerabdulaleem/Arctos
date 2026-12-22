@@ -199,6 +199,10 @@ pub struct Security {
     /// Share of supply held by the ten biggest ordinary wallets, in percent.
     /// Locked wallets and labelled ones (pools, burn addresses) are left out.
     pub top10_pct: Option<f64>,
+    /// The biggest ordinary wallets' shares of supply, biggest first, in
+    /// percent (up to eleven). On a bonding curve the biggest is usually the
+    /// curve itself, which the app leaves out.
+    pub top_holder_pcts: Option<Vec<f64>>,
     /// Share of the pool's liquidity tokens that are burned or locked, in percent.
     pub lp_locked_pct: Option<f64>,
     pub source: &'static str,
@@ -218,6 +222,7 @@ impl Security {
             mint_active: None,
             freeze_active: None,
             top10_pct: None,
+            top_holder_pcts: None,
             lp_locked_pct: None,
             source: "GoPlus",
         }
@@ -569,35 +574,45 @@ const BURN_ADDRESSES: [&str; 3] = [
     "11111111111111111111111111111111",
 ];
 
-/// Share of supply held by the ten biggest ordinary wallets, in percent.
+/// The biggest ordinary wallets' shares of supply, biggest first, in percent.
 ///
 /// GoPlus lists holders biggest first with `percent` as a fraction of supply.
 /// Locked wallets and wallets GoPlus labels (pools, exchanges, burn
 /// addresses) are skipped, since a pool holding half the supply is normal.
-pub fn top_holder_pct(entry: &Value) -> Option<f64> {
+pub fn top_holder_shares(entry: &Value) -> Option<Vec<f64>> {
     let holders = entry.get("holders")?.as_array()?;
     if holders.is_empty() {
         return None;
     }
-    let ordinary = holders.iter().filter(|h| {
-        let tagged = h
-            .get("tag")
-            .and_then(|t| t.as_str())
-            .is_some_and(|t| !t.trim().is_empty());
-        let address = h
-            .get("address")
-            .or_else(|| h.get("account"))
-            .and_then(|a| a.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        !tagged && !loose_flag(h.get("is_locked")) && !BURN_ADDRESSES.contains(&address.as_str())
-    });
-    let total: f64 = ordinary
-        .take(10)
+    let shares = holders
+        .iter()
+        .filter(|h| {
+            let tagged = h
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| !t.trim().is_empty());
+            let address = h
+                .get("address")
+                .or_else(|| h.get("account"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !tagged
+                && !loose_flag(h.get("is_locked"))
+                && !BURN_ADDRESSES.contains(&address.as_str())
+        })
         .filter_map(|h| loose_num(h.get("percent")))
-        .map(|f| f.clamp(0.0, 1.0))
-        .sum();
-    Some((total.min(1.0) * 1000.0).round() / 10.0)
+        .map(|f| (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0)
+        .take(11)
+        .collect();
+    Some(shares)
+}
+
+/// Share of supply held by the ten biggest ordinary wallets, in percent.
+pub fn top_holder_pct(entry: &Value) -> Option<f64> {
+    let shares = top_holder_shares(entry)?;
+    let total: f64 = shares.iter().take(10).sum();
+    Some((total.min(100.0) * 10.0).round() / 10.0)
 }
 
 /// Share of the liquidity tokens that are burned or locked, in percent.
@@ -729,6 +744,7 @@ pub fn score_evm(entry: &Value) -> Security {
         mint_active: Some(mintable),
         freeze_active: None,
         top10_pct: top_holder_pct(entry),
+        top_holder_pcts: top_holder_shares(entry),
         lp_locked_pct: lp_locked_pct(entry),
         source: "GoPlus",
     }
@@ -793,6 +809,7 @@ pub fn score_solana(entry: &Value) -> Security {
         mint_active: entry.get("mintable").map(|_| mintable),
         freeze_active: entry.get("freezable").map(|_| freezable),
         top10_pct: top_holder_pct(entry),
+        top_holder_pcts: top_holder_shares(entry),
         lp_locked_pct: lp_locked_pct(entry),
         source: "GoPlus",
     }

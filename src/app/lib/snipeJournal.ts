@@ -4,6 +4,7 @@
 // Suggested changes never apply themselves: each waits for the user to press Apply.
 
 import type { FeedToken, Security, SniperToken } from '../services/sniperService';
+import { top10Of } from './launchSnipe';
 
 export type JournalLane = 'launch' | 'curve' | 'smart' | 'filters' | 'manual';
 
@@ -89,7 +90,7 @@ export function entryFeatures(t: SniperToken, security: Security | null | undefi
     trades: trades || null,
     buyers: flow?.buyers || null,
     holders: feed?.holders ?? sec?.holders ?? null,
-    top10Pct: feed?.top10Pct ?? sec?.top10Pct ?? null,
+    top10Pct: top10Of(t, sec),
     devHoldingPct: feed?.developer?.holdingPct ?? null,
     devVerdict: feed?.developer?.verdict ?? null,
     riskScore: sec?.available ? sec.riskScore : null,

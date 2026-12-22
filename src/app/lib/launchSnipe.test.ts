@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FeedToken, Security } from '../services/sniperService';
-import { CURVE_MIN_POINTS, curveVerdict, isLaunchAge, LAUNCH_MIN_POINTS, launchVerdict } from './launchSnipe';
+import { CURVE_MIN_POINTS, curveVerdict, isLaunchAge, LAUNCH_MIN_POINTS, launchVerdict, top10Of } from './launchSnipe';
 
 const NOW = 1_800_000_000_000;
 const safe: Security = {
@@ -90,5 +90,24 @@ describe('pre bond lane', () => {
     expect(curveVerdict(with_({ top10Pct: 60 }), safe, { now: NOW }).reasons.join()).toMatch(/Top 10/);
     expect(curveVerdict(with_({ holders: null }), { ...safe, holders: null }, { now: NOW }).reasons.join()).toMatch(/Holder count/);
     expect(curveVerdict(curve, null, { now: NOW }).reasons.join()).toMatch(/not checked/);
+  });
+});
+
+describe('liquidity lock', () => {
+  it('counts a Pump.fun coin on its PumpSwap pool as burned, and no other PumpSwap pool', () => {
+    const pumpCoin = launch({ address: 'Abcpump', dex: 'pumpswap' });
+    expect(launchVerdict(pumpCoin, { ...safe, lpLockedPct: 0 }, { now: NOW }).ok).toBe(true);
+    const other = launch({ address: 'Abcxyz', dex: 'pumpswap' });
+    expect(launchVerdict(other, { ...safe, lpLockedPct: 0 }, { now: NOW }).reasons.join()).toMatch(/burned or locked/);
+  });
+});
+
+describe('holder spread on a bonding curve', () => {
+  it('leaves the curve itself out of the top 10', () => {
+    const onCurve = launch({ onCurve: true, graduation: { percent: 70, completed: false }, top10Pct: null });
+    const shares = [42, 4, 3, 3, 2, 2, 2, 1, 1, 1];
+    expect(top10Of(onCurve, { ...safe, top10Pct: 61, topHolderPcts: shares })).toBe(19);
+    const pool = launch({ top10Pct: null });
+    expect(top10Of(pool, { ...safe, top10Pct: 61, topHolderPcts: shares })).toBe(61);
   });
 });

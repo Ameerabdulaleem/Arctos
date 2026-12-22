@@ -65,6 +65,8 @@ export interface Security {
   freezeActive?: boolean | null;
   /** Share of supply in the ten biggest ordinary wallets (pools, locks and burns left out), in percent. */
   top10Pct?: number | null;
+  /** The biggest ordinary wallets' shares of supply, biggest first, in percent. */
+  topHolderPcts?: number[] | null;
   /** Share of the pool's liquidity tokens burned or locked, in percent. */
   lpLockedPct?: number | null;
   source: string;

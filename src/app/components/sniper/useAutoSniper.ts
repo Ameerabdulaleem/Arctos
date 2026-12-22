@@ -201,7 +201,7 @@ export function useAutoSniper(o: Options) {
               : smartVerdict(t, sec, { now, trending });
         // Judge with the contract check assumed clean first, then check the best few for real.
         const assumed: Security = {
-          available: true, riskScore: 0, riskLevel: 'low', flags: [], buyTaxPct: 0, sellTaxPct: 0, holders: null, isHoneypot: false,
+          available: true, riskScore: 0, riskLevel: 'low', flags: [], buyTaxPct: 0, sellTaxPct: 0, holders: 1_000_000, isHoneypot: false,
           mintActive: false, freezeActive: false, top10Pct: null, lpLockedPct: 100, source: 'assumed',
         };
         const known = (t: SniperToken): Security | null => ('security' in t && (t as FeedToken).security) || security.current.get(t.id)?.value || null;
@@ -211,7 +211,7 @@ export function useAutoSniper(o: Options) {
           if (!lane) continue;
           laneCounts[lane] = (laneCounts[lane] ?? 0) + 1;
           const sec = known(c.token);
-          // Before the real check, an unknown holder spread is assumed fine so the best get checked.
+          // Before the real check, unknown holders are assumed fine so the best get checked for real.
           const guess = sec?.available ? sec : { ...assumed, top10Pct: (c.token as FeedToken).top10Pct ?? 0 };
           const v = verdict(lane, c.token, guess, c.trending);
           if (!v.ok) {

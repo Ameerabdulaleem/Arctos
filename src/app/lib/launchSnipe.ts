@@ -43,6 +43,30 @@ function isFeed(t: SniperToken): t is FeedToken {
   return 'score' in t && typeof (t as FeedToken).score === 'object';
 }
 
+/**
+ * Share of a pool's liquidity tokens that are burned or locked, in percent. Pump.fun burns the
+ * liquidity tokens of every coin it moves to its own PumpSwap pool, so those pools count as fully
+ * burned even when the contract check reports nothing. A PumpSwap pool for any other token is
+ * judged on the check alone, since anyone can open one with liquidity they can take back.
+ */
+export function lpLockedOf(t: Pick<SniperToken, 'chain' | 'dex' | 'address'>, sec: Security | null | undefined): number | null {
+  if (t.chain === 'solana' && t.dex === 'pumpswap' && t.address.endsWith('pump')) return 100;
+  return sec?.lpLockedPct ?? null;
+}
+
+/**
+ * Share held by the ten biggest wallets. On a bonding curve the biggest holder is the curve itself,
+ * holding the tokens not sold yet, so it is left out there and the next ones are counted instead.
+ */
+export function top10Of(t: SniperToken, sec: Security | null | undefined): number | null {
+  const feed = isFeed(t) ? t : null;
+  const shares = sec?.topHolderPcts;
+  if (feed?.onCurve && shares && shares.length > 1) {
+    return Math.round(shares.slice(1, 11).reduce((a, b) => a + b, 0) * 10) / 10;
+  }
+  return feed?.top10Pct ?? sec?.top10Pct ?? null;
+}
+
 /** Age in minutes, or null when the pool's creation time is unknown. */
 export function ageMinutes(t: Pick<SniperToken, 'createdAt'>, now = Date.now()): number | null {
   return t.createdAt ? (now - t.createdAt) / 60_000 : null;
@@ -56,7 +80,8 @@ export function isLaunchAge(t: Pick<SniperToken, 'createdAt'>, now = Date.now())
 
 function flowOf(t: SniperToken): { buys: number; sells: number; buyers: number | null } {
   if (isFeed(t)) {
-    const f = t.flow1h.buys + t.flow1h.sells > 0 ? t.flow1h : t.flow24h;
+    // The last hour when it has enough trades to judge, otherwise the day.
+    const f = t.flow1h.buys + t.flow1h.sells >= 30 ? t.flow1h : t.flow24h;
     return { buys: f.buys, sells: f.sells, buyers: f.buyers || null };
   }
   return { buys: t.buys24h, sells: t.sells24h, buyers: null };
@@ -97,7 +122,7 @@ export function launchVerdict(t: SniperToken, security: Security | null | undefi
     if (Math.max(sec.buyTaxPct ?? 0, sec.sellTaxPct ?? 0) > L.maxTaxPct) reasons.push('Trade tax above 1%');
   }
 
-  const top10 = feed?.top10Pct ?? sec?.top10Pct ?? null;
+  const top10 = top10Of(t, sec);
   if (top10 == null) reasons.push('Holder spread not known yet');
   else if (top10 > L.maxTop10Pct) reasons.push(`Top 10 wallets hold ${top10.toFixed(0)}%`);
   else good.push(`Top 10 wallets hold only ${top10.toFixed(0)}%`);
@@ -108,7 +133,7 @@ export function launchVerdict(t: SniperToken, security: Security | null | undefi
     if (progress < L.minCurvePct) reasons.push(`Only ${progress.toFixed(0)}% along its bonding curve`);
     if (t.marketCapUsd < L.minMarketCapUsd) reasons.push('Market cap under $8k');
   } else {
-    const lp = sec?.lpLockedPct ?? null;
+    const lp = lpLockedOf(t, sec);
     if (lp == null) reasons.push('Liquidity lock not confirmed');
     else if (lp < L.minLpLockedPct) reasons.push(`Only ${lp.toFixed(0)}% of liquidity is burned or locked`);
     else good.push('Liquidity burned or locked');
@@ -219,7 +244,7 @@ export function curveVerdict(t: SniperToken, security: Security | null | undefin
     if (Math.max(sec.buyTaxPct ?? 0, sec.sellTaxPct ?? 0) > LAUNCH_LIMITS.maxTaxPct) reasons.push('Trade tax above 1%');
   }
 
-  const top10 = feed?.top10Pct ?? sec?.top10Pct ?? null;
+  const top10 = top10Of(t, sec);
   if (top10 == null) reasons.push('Holder spread not known yet');
   else if (top10 > C.maxTop10Pct) reasons.push(`Top 10 wallets hold ${top10.toFixed(0)}%`);
 
