@@ -77,7 +77,7 @@ export function AutoSniperCard({ on, onToggle, canRun, whyNot, strategy, onStrat
           })}
           {paperMode && (
             <div className="panel-inset space-y-1 p-3 text-[11px] leading-snug text-zinc-400">
-              <p><span className="font-medium text-zinc-200">New launches and pre bond:</span> half your snipe size. {describeLanePlan(LAUNCH_EXIT_PLAN)}</p>
+              <p><span className="font-medium text-zinc-200">New launches and pre bond:</span> {describeLanePlan(LAUNCH_EXIT_PLAN)}</p>
               <p><span className="font-medium text-zinc-200">Trending:</span> {describeLanePlan(AUTO_EXIT_PLAN)}</p>
               <p>Snipes you pick yourself, and snipes bought with your own filters, keep your exit plan as you set it.</p>
             </div>

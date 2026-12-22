@@ -2,7 +2,7 @@
 // before most traders find them, and only buys when every safety check passes: a real contract
 // check, no live mint or freeze authority, no sell tax, liquidity that cannot be pulled, holders
 // spread out, a developer who holds little and has no poor record, and real buyers rather than
-// bots. Early entries carry the most rug risk of any trade, so the lane buys smaller and its exit
+// bots. Early entries carry the most rug risk of any trade, so the lane's exit
 // plan is quicker. Missing data is treated as a failed check, never as a pass.
 
 import type { FeedToken, Security, SniperToken } from '../services/sniperService';
@@ -17,8 +17,6 @@ export const LAUNCH_MIN_AGE_MIN = 5;
 export const LAUNCH_MAX_AGE_MIN = 60;
 /** The lowest points a new launch needs to be bought. */
 export const LAUNCH_MIN_POINTS = 45;
-/** Share of the normal snipe size the launch lane spends, since early entries are riskier. */
-export const LAUNCH_SIZE_SHARE = 0.5;
 
 /** Safety limits for the lane. */
 export const LAUNCH_LIMITS = {
@@ -185,7 +183,7 @@ export function launchVerdict(t: SniperToken, security: Security | null | undefi
 // Tokens still trading on a launchpad's bonding curve (Pump.fun, LetsBonk, Four.meme and the
 // rest), caught before they graduate to a real pool. Most curve tokens never graduate, so this lane
 // wants steady progress (not stuck near 0%, not about to finish), many real buyers, holders spread
-// out, a developer who holds little and a clean contract. It buys small and exits quickly.
+// out, a developer who holds little and a clean contract. It exits quickly.
 
 export const CURVE_MIN_POINTS = 45;
 export const CURVE_LIMITS = {
