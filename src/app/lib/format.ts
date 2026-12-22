@@ -40,6 +40,14 @@ function compactIn(code: string, value: number): string {
   return money(code, 2, 2).format(value);
 }
 
+/**
+ * Adds the currency code after an amount in any currency but the dollar, so a price in naira or
+ * another currency can never be mistaken for a dollar price ("₦62,855,000.00 NGN").
+ */
+function labelled(code: string, text: string): string {
+  return code === 'USD' || text === '—' ? text : `${text} ${code}`;
+}
+
 /** A US dollar amount converted into the display currency. */
 export function toDisplay(usd: number): number {
   return usd * getCurrency().rate;
@@ -49,19 +57,19 @@ export function toDisplay(usd: number): number {
 export function formatPrice(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const { code, rate } = getCurrency();
-  return priceIn(code, value * rate);
+  return labelled(code, priceIn(code, value * rate));
 }
 
 export function formatUsd(value: number | null | undefined, maxFraction = 2): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const { code, rate } = getCurrency();
-  return money(code, maxFraction).format(value * rate);
+  return labelled(code, money(code, maxFraction).format(value * rate));
 }
 
 export function formatCompactUsd(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const { code, rate } = getCurrency();
-  return compactIn(code, value * rate);
+  return labelled(code, compactIn(code, value * rate));
 }
 
 /** Always in US dollars, for places priced in dollars such as the USDT practice account. */
