@@ -37,6 +37,9 @@ import { describePlan } from '../lib/exitPlan';
 import { useTickers } from '../hooks/useTickers';
 import { Collapsible } from './ui/Collapsible';
 import { AutoSniperCard } from './sniper/AutoSniperCard';
+import { JournalCard } from './sniper/JournalCard';
+import { useSnipeJournal } from './sniper/useSnipeJournal';
+import { entryFeatures, newEntry } from '../lib/snipeJournal';
 import { SniperWalletCard } from './sniper/SniperWalletCard';
 import { useAutoSniper } from './sniper/useAutoSniper';
 import { formatCompactUsd, formatDollarPrice, formatDollars, formatNumber, formatPct, formatPrice, formatUsd, pnlClass, safeHref, shortAddress, timeAgo } from '../lib/format';
@@ -497,6 +500,7 @@ export function SniperPanel() {
 
   const sniperPositions = paper.positions.filter((p) => p.source === 'sniper');
   const record = useMemo(() => snipeRecord(paper.account.fills), [paper.account.fills]);
+  const journal = useSnipeJournal(paper.account);
 
   const walletSell = useCallback((w: WalletSnipe, fraction: number) => {
     entryPrice.current = null;
@@ -757,7 +761,7 @@ export function SniperPanel() {
     return { label: `Buy ${walletSettings.spend[t.chain] ?? '?'} ${chain.native.symbol}` };
   };
 
-  const paperBuy = useCallback((token: SniperToken, spend: number, note: string, lane: SnipeLane = 'manual'): boolean => {
+  const paperBuy = useCallback((token: SniperToken, spend: number, note: string, lane: SnipeLane = 'manual', info?: { security?: Security | null; trending?: boolean; points?: number }): boolean => {
     if (!token.priceUsd || token.priceUsd <= 0) {
       toast.error('No live price for this token.');
       return false;
@@ -779,9 +783,14 @@ export function SniperPanel() {
       toast.error(r.error);
       return false;
     }
+    // A token already held is a top up, not a new trade, so only fresh snipes go in the journal.
+    if (!paper.account.positions[token.id]) {
+      const sec = info?.security ?? (token as Partial<FeedToken>).security ?? null;
+      journal.record(newEntry(token, lane, 'paper', spend, entryFeatures(token, sec, { trending: info?.trending, points: info?.points ?? null })));
+    }
     toast.success(`${note === 'Auto snipe' ? 'Auto sniped' : 'Sniped'} ${token.symbol}`, { description: `${formatDollars(spend)} of paper money at ${formatDollarPrice(token.priceUsd)}.` });
     return true;
-  }, [paper, sniperPositions.length]);
+  }, [paper, sniperPositions.length, journal]);
 
   const snipe = useCallback(
     (token: SniperToken, automatic = false) => {
@@ -851,8 +860,9 @@ export function SniperPanel() {
     filters,
     isDone: (id) => autoDone.current.has(id) || Boolean(paper.account.positions[id]) || walletSnipes.some((w) => w.id === id),
     lanes: walletSettings.autoLanes,
+    tuning: journal.tuning,
     blocked: autoBlocked,
-    buy: async (token, why, lane) => {
+    buy: async (token, why, lane, info) => {
       let ok: boolean;
       if (mode === 'sniper') {
         ok = await sniperBuyToken(token, true, why);
@@ -860,7 +870,7 @@ export function SniperPanel() {
         // New launches and pre bond tokens are the riskiest entries, so they buy smaller.
         const size = lane === 'launch' || lane === 'curve' ? filters.maxPositionUsd * LAUNCH_SIZE_SHARE : filters.maxPositionUsd;
         const spend = Math.min(size, walletSettings.paperBudgetUsd - paperInSnipes, paper.availableCash);
-        ok = spend >= 5 && paperBuy(token, spend, 'Auto snipe', lane);
+        ok = spend >= 5 && paperBuy(token, spend, 'Auto snipe', lane, info);
       }
       if (ok) {
         autoDone.current.add(token.id);
@@ -1088,6 +1098,7 @@ export function SniperPanel() {
               )}
             </Card>
           )}
+          {mode === 'paper' && <JournalCard entries={journal.entries} tuning={journal.tuning} onTuning={journal.setTuning} server={journal.server} />}
           <Collapsible id="sniper-results" title={mode === 'paper' ? 'Measured results' : 'Paper results'} icon={<IconTile tone="mint" size="sm"><Trophy /></IconTile>}
             summary={record.winRatePct == null ? 'No closed snipes yet' : `Win rate ${record.winRatePct.toFixed(0)}%, ${record.closed} closed`} defaultOpen>
             <p className="mb-4 text-[11px] leading-relaxed text-zinc-500">The sniper's real record from paper snipes that were sold out completely. A snipe sold in steps counts once. No filter can guarantee a win rate, so judge it on these numbers.</p>

@@ -11,7 +11,7 @@
 // Every scan is logged, with why tokens were skipped.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { curveVerdict, isLaunchAge, launchVerdict } from '../../lib/launchSnipe';
+import { curveVerdict, isLaunchAge, launchVerdict, type Tuning } from '../../lib/launchSnipe';
 import { smartVerdict, type SmartVerdict } from '../../lib/smartSnipe';
 import type { AutoLanes } from '../../lib/walletSnipes';
 import {
@@ -57,12 +57,14 @@ interface Options {
   filters: SniperFilters;
   /** Lanes the automatic filter buys from. */
   lanes: AutoLanes;
+  /** Limits approved from the snipe journal. */
+  tuning: Tuning;
   /** Already bought or held, so never bought again. */
   isDone: (id: string) => boolean;
   /** A reason buying is not possible right now (budget, positions, locked wallet), or null. */
   blocked: () => string | null;
   /** Buys the token. Resolves true when it was bought. */
-  buy: (token: SniperToken, why: string, lane: AutoLane) => Promise<boolean>;
+  buy: (token: SniperToken, why: string, lane: AutoLane, info: { security: Security | null; trending: boolean; points: number }) => Promise<boolean>;
 }
 
 const SCAN_MS = 20_000;
@@ -135,7 +137,7 @@ export function useAutoSniper(o: Options) {
   }, []);
 
   const scan = useCallback(async () => {
-    const { chains, strategy, filters, lanes, isDone, blocked, buy } = opts.current;
+    const { chains, strategy, filters, lanes, tuning, isDone, blocked, buy } = opts.current;
     if (busy.current) return;
     const block = blocked();
     if (block) {
@@ -181,7 +183,7 @@ export function useAutoSniper(o: Options) {
       const candidates = [...pool.values()].filter(({ token }) => !isDone(token.id));
       const skipped = new Map<string, number>();
       const skip = (reason: string) => skipped.set(category(reason), (skipped.get(category(reason)) ?? 0) + 1);
-      let winners: Array<{ token: SniperToken; points: number; why: string; lane: AutoLane }> = [];
+      let winners: Array<{ token: SniperToken; points: number; why: string; lane: AutoLane; security?: Security | null; trending?: boolean }> = [];
       const laneCounts: Partial<Record<AutoLane, number>> = {};
       let checks = 0;
 
@@ -194,8 +196,8 @@ export function useAutoSniper(o: Options) {
           return lanes.trending ? 'smart' : null;
         };
         const verdict = (lane: AutoLane, t: SniperToken, sec: Security | null, trending: boolean): SmartVerdict =>
-          lane === 'launch' ? launchVerdict(t, sec, { now, trending })
-            : lane === 'curve' ? curveVerdict(t, sec, { now, trending })
+          lane === 'launch' ? launchVerdict(t, sec, { now, trending, tuning })
+            : lane === 'curve' ? curveVerdict(t, sec, { now, trending, tuning })
               : smartVerdict(t, sec, { now, trending });
         // Judge with the contract check assumed clean first, then check the best few for real.
         const assumed: Security = {
@@ -226,7 +228,7 @@ export function useAutoSniper(o: Options) {
             if (!cached?.available) checks += 1;
             const sec = cached?.available ? cached : await securityOf(c.token);
             const v = verdict(lane, c.token, sec, c.trending);
-            if (v.ok) winners.push({ token: c.token, points: v.points, lane, why: `${LANE_LABEL[lane]}: ${v.good.slice(0, 2).join(', ') || `${v.points} points`}` });
+            if (v.ok) winners.push({ token: c.token, points: v.points, lane, security: sec, trending: c.trending, why: `${LANE_LABEL[lane]}: ${v.good.slice(0, 2).join(', ') || `${v.points} points`}` });
             else skip(v.reasons[0]);
           }
         }
@@ -256,7 +258,7 @@ export function useAutoSniper(o: Options) {
         checks,
       });
       if (!best) return;
-      const ok = await buy(best.token, best.why, best.lane);
+      const ok = await buy(best.token, best.why, best.lane, { security: best.security ?? security.current.get(best.token.id)?.value ?? null, trending: Boolean(best.trending), points: best.points });
       if (ok) log('buy', `Bought ${best.token.symbol} on ${byKey.get(best.token.chain)?.name ?? best.token.chain}: ${best.why}`);
     } catch (e) {
       log('error', e instanceof Error ? e.message : 'The scan failed.');

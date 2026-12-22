@@ -22,6 +22,7 @@ pub mod discover;
 pub mod error;
 pub mod fx;
 pub mod indexers;
+pub mod journal;
 pub mod keeper;
 pub mod launchpad;
 pub mod market;
@@ -443,6 +444,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/sniper/keeper/sync",
             // Room for 50 open snipes with their exit plans.
             post(keeper::sync).layer(DefaultBodyLimit::max(160 * 1024)),
+        )
+        // Snipe journal: finished trades, for the win rate and filter suggestions
+        .route(
+            "/api/sniper/journal",
+            post(journal::save).layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
             "/api/sniper/keeper/tick",

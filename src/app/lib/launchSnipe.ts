@@ -7,6 +7,10 @@
 
 import type { FeedToken, Security, SniperToken } from '../services/sniperService';
 import type { SmartVerdict } from './smartSnipe';
+import type { AutoTuning } from './snipeJournal';
+
+/** Limits you approved from the snipe journal. Each replaces the lane's default for that limit. */
+export type Tuning = Partial<AutoTuning>;
 
 /** Youngest and oldest a token may be for the launch lane, in minutes. */
 export const LAUNCH_MIN_AGE_MIN = 5;
@@ -59,9 +63,16 @@ function flowOf(t: SniperToken): { buys: number; sells: number; buyers: number |
 }
 
 /** The launch lane's verdict on one token. `security` is the contract check, when known. */
-export function launchVerdict(t: SniperToken, security: Security | null | undefined, opts: { now?: number; trending?: boolean } = {}): SmartVerdict {
+export function launchVerdict(t: SniperToken, security: Security | null | undefined, opts: { now?: number; trending?: boolean; tuning?: Tuning } = {}): SmartVerdict {
   const now = opts.now ?? Date.now();
-  const L = LAUNCH_LIMITS;
+  const tu = opts.tuning ?? {};
+  const L = {
+    ...LAUNCH_LIMITS,
+    ...(tu.minBuySharePct != null && { minBuySharePct: tu.minBuySharePct }),
+    ...(tu.maxTop10Pct != null && { maxTop10Pct: tu.maxTop10Pct }),
+    ...(tu.minHolders != null && { minHolders: tu.minHolders }),
+    ...(tu.minLiquidityUsd != null && { minLiquidityUsd: tu.minLiquidityUsd }),
+  };
   const reasons: string[] = [];
   const good: string[] = [];
   const feed = isFeed(t) ? t : null;
@@ -101,7 +112,7 @@ export function launchVerdict(t: SniperToken, security: Security | null | undefi
     if (lp == null) reasons.push('Liquidity lock not confirmed');
     else if (lp < L.minLpLockedPct) reasons.push(`Only ${lp.toFixed(0)}% of liquidity is burned or locked`);
     else good.push('Liquidity burned or locked');
-    if (t.liquidityUsd < L.minLiquidityUsd) reasons.push('Liquidity under $10k');
+    if (t.liquidityUsd < L.minLiquidityUsd) reasons.push(`Liquidity under $${Math.round(L.minLiquidityUsd / 1000)}k`);
   }
 
   const dev = feed?.developer ?? null;
@@ -169,9 +180,17 @@ export const CURVE_LIMITS = {
 } as const;
 
 /** The pre bond lane's verdict on a token still on its bonding curve. */
-export function curveVerdict(t: SniperToken, security: Security | null | undefined, opts: { now?: number; trending?: boolean } = {}): SmartVerdict {
+export function curveVerdict(t: SniperToken, security: Security | null | undefined, opts: { now?: number; trending?: boolean; tuning?: Tuning } = {}): SmartVerdict {
   const now = opts.now ?? Date.now();
-  const C = CURVE_LIMITS;
+  const tu = opts.tuning ?? {};
+  const C = {
+    ...CURVE_LIMITS,
+    ...(tu.minBuySharePct != null && { minBuySharePct: tu.minBuySharePct }),
+    ...(tu.maxTop10Pct != null && { maxTop10Pct: tu.maxTop10Pct }),
+    ...(tu.minHolders != null && { minHolders: tu.minHolders }),
+    ...(tu.minCurvePct != null && { minCurvePct: tu.minCurvePct }),
+    ...(tu.maxCurvePct != null && { maxCurvePct: tu.maxCurvePct }),
+  };
   const reasons: string[] = [];
   const good: string[] = [];
   const feed = isFeed(t) ? t : null;

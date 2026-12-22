@@ -1113,7 +1113,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()
@@ -1124,7 +1124,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// The store only ever sees a hash of the browser's key, so a leaked table
 /// cannot be used to read or change anyone's trades.
-fn owner_id(device_key: &str) -> Option<String> {
+pub(crate) fn owner_id(device_key: &str) -> Option<String> {
     let ok = (32..=128).contains(&device_key.len())
         && device_key
             .bytes()
