@@ -316,6 +316,30 @@ async fn db_connected(state: &AppState) -> bool {
     )
 }
 
+#[derive(Serialize)]
+struct ModeResponse {
+    version: &'static str,
+    /// "server" (pollers and live streams) or "on_demand" (serverless function).
+    mode: &'static str,
+    /// True when the WebSocket streams are available.
+    realtime: bool,
+}
+
+/// How this service runs, answered at once with no upstream calls. The web app asks this
+/// on start to choose between live streams and polling, so it never waits for `/api/status`,
+/// which warms the caches first and can take several seconds on a fresh instance.
+async fn mode(State(state): State<Arc<AppState>>) -> Json<ModeResponse> {
+    Json(ModeResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        mode: if state.config.on_demand {
+            "on_demand"
+        } else {
+            "server"
+        },
+        realtime: !state.config.on_demand,
+    })
+}
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -349,9 +373,13 @@ async fn ws_sniper(
 /// stale while the CDN refreshes it in the background.
 pub fn cdn_cache_policy(path: &str) -> Option<(u32, u32)> {
     Some(match path {
-        "/api/market/tickers" => (2, 0),
+        // A short stale window lets the CDN answer at once with prices a few seconds old
+        // while it fetches new ones, instead of making the visitor wait on the function.
+        "/api/market/tickers" => (2, 8),
         "/api/market/depth" | "/api/market/trades" => (1, 0),
-        "/api/market/klines" => (3, 0),
+        "/api/market/klines" => (3, 6),
+        // Only changes with a new deployment, which clears the CDN cache.
+        "/api/mode" => (3600, 86400),
         "/api/market/overview" | "/api/market/coins" => (30, 120),
         "/api/whales" => (10, 60),
         "/api/whales/smart" => (300, 1800),
@@ -420,6 +448,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/api/health", get(health))
         .route("/api/status", get(status))
+        .route("/api/mode", get(mode))
         // Market
         .route("/api/market/overview", get(market::get_overview))
         .route("/api/market/coins", get(market::get_coins))
@@ -527,7 +556,8 @@ mod tests {
 
     #[test]
     fn only_public_market_data_is_cacheable() {
-        assert_eq!(cdn_cache_policy("/api/market/tickers"), Some((2, 0)));
+        assert_eq!(cdn_cache_policy("/api/market/tickers"), Some((2, 8)));
+        assert_eq!(cdn_cache_policy("/api/mode"), Some((3600, 86400)));
         assert_eq!(cdn_cache_policy("/api/news"), Some((60, 600)));
         assert_eq!(cdn_cache_policy("/api/portfolio/0xabc"), Some((15, 60)));
         assert_eq!(

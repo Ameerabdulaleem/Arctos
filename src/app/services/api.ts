@@ -125,11 +125,13 @@ let realtimeCheck: Promise<boolean> | null = null;
 
 /**
  * Whether the data service offers live WebSocket streams. A serverless deployment does not,
- * and the app polls instead. The answer is fetched once and shared.
+ * and the app polls instead. The answer is fetched once and shared. It comes from the quick
+ * mode check, which answers at once and is cached at the edge, never from /api/status,
+ * which warms every cache first and can take seconds on a fresh instance.
  */
 export function realtimeAvailable(): Promise<boolean> {
   if (!realtimeCheck) {
-    realtimeCheck = apiGet<{ realtime?: boolean }>('/api/status', { timeoutMs: 10_000 })
+    realtimeCheck = apiGet<{ realtime?: boolean }>('/api/mode', { timeoutMs: 10_000, check: withFields('realtime') })
       .then((status) => status.realtime === true)
       .catch(() => {
         // Ask again next time instead of remembering a failure.
