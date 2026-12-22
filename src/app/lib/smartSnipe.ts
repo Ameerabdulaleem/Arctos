@@ -25,6 +25,14 @@ export interface ChaseCheck {
 
 /** The lowest points a token needs to be bought automatically. */
 export const SMART_MIN_POINTS = 40;
+/** Older pools rarely make the quick moves the exit plan aims for. */
+export const SMART_MAX_AGE_DAYS = 7;
+/** Daily volume must be at least this many times the liquidity: real trading, not a quiet pool. */
+export const SMART_MIN_TURNOVER = 1;
+/** Above this share of buys, with plenty of trades, the flow looks like bots buying from themselves. */
+export const SMART_MAX_BUY_SHARE_PCT = 90;
+export const SMART_MAX_TOP10_PCT = 40;
+export const SMART_MIN_LP_LOCKED_PCT = 50;
 
 const pct = (n: number) => `${n > 0 ? '+' : ''}${n.toFixed(0)}%`;
 
@@ -80,11 +88,14 @@ export function smartVerdict(t: SniperToken, security: Security | null | undefin
     if (sec.isHoneypot) reasons.push('Flagged as a honeypot');
     if (sec.riskScore > 40) reasons.push(`Contract risk score ${sec.riskScore} is too high`);
     if (Math.max(sec.buyTaxPct ?? 0, sec.sellTaxPct ?? 0) > 10) reasons.push('Trade tax above 10%');
+    if (sec.mintActive === true) reasons.push('Mint authority is still live');
+    if (sec.freezeActive === true) reasons.push('Freeze authority is still live');
+    const top10 = feed?.top10Pct ?? sec.top10Pct ?? null;
+    if (top10 != null && top10 > SMART_MAX_TOP10_PCT) reasons.push(`Top 10 wallets hold ${top10.toFixed(0)}%`);
+    if (!onCurve && sec.lpLockedPct != null && sec.lpLockedPct < SMART_MIN_LP_LOCKED_PCT) reasons.push(`Only ${sec.lpLockedPct.toFixed(0)}% of liquidity is burned or locked`);
   } else if (!(onCurve && feed?.score.checked)) {
-    // No contract data yet: only a deep pool that has traded for hours is trusted without it.
-    const ageH = t.createdAt ? (now - t.createdAt) / 3600_000 : 0;
-    if (onCurve || t.liquidityUsd < 75_000 || ageH < 3) reasons.push('Contract not checked yet');
-    else good.push('No contract data, but a deep pool trading for hours');
+    // Every token goes through a real contract check before it is bought, trending or not.
+    reasons.push('Contract not checked yet');
   }
   if (feed?.developer?.holdingPct != null && feed.developer.holdingPct > 15) reasons.push(`Developer still holds ${feed.developer.holdingPct.toFixed(0)}%`);
   if (feed?.developer?.verdict === 'poor') reasons.push('Developer has a poor record');
@@ -99,11 +110,15 @@ export function smartVerdict(t: SniperToken, security: Security | null | undefin
     if (t.liquidityUsd > 0 && t.marketCapUsd / t.liquidityUsd > 40) reasons.push('Market cap is over 40 times the liquidity, easy to dump on');
     const ageMin = t.createdAt ? (now - t.createdAt) / 60_000 : null;
     if (ageMin != null && ageMin < 20) reasons.push('Pool is under 20 minutes old');
+    if (ageMin != null && ageMin > SMART_MAX_AGE_DAYS * 1440) reasons.push(`Over ${SMART_MAX_AGE_DAYS} days old, older tokens rarely make quick moves`);
+    const turnover = t.liquidityUsd > 0 ? t.volume24hUsd / t.liquidityUsd : 0;
+    if (turnover < SMART_MIN_TURNOVER) reasons.push('Too little trading for its liquidity');
   }
 
   const share = buyShare(t);
   if (share.trades < (onCurve ? 30 : 150)) reasons.push('Too few trades to trust');
   if (share.pct == null || share.pct < 52) reasons.push(`Sellers in control (${share.pct == null ? 'no' : share.pct.toFixed(0) + '%'} buys)`);
+  else if (share.pct > SMART_MAX_BUY_SHARE_PCT) reasons.push(`${share.pct.toFixed(0)}% of trades are buys, which looks like bots`);
 
   const chase = chaseCheck(t);
   if (chase.note && (chase.chasing || chase.dumping)) reasons.push(chase.note);

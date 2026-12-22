@@ -1,17 +1,31 @@
 // The auto sniper loop. While it is on and the page is open, it scans the launchpad feeds, the
-// busiest pools and DexScreener's lists of every chain it covers (Solana and BNB Chain by default)
-// every 30 seconds, judges every token with either the
-// automatic filter or the user's own filters, and buys the best one that passes, within the
-// budget and open position limit. Every scan is logged, with why tokens were skipped.
+// newest and busiest pools and DexScreener's lists of every chain it covers (Solana and BNB Chain
+// by default) every 20 seconds, judges every token with either the automatic filter or the user's
+// own filters, and buys the best one that passes, within the budget and open position limit.
+//
+// The automatic filter has three lanes, each with its own safety checks and exit plan:
+//   * new launches, 5 to 60 minutes old with an ordinary pool,
+//   * pre bond tokens, still on a launchpad's bonding curve (one curve launchpad per chain is
+//     read on each scan, in turn, so every launchpad is covered within a few minutes),
+//   * trending and older tokens, off unless switched on.
+// Every scan is logged, with why tokens were skipped.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { smartVerdict } from '../../lib/smartSnipe';
+import { curveVerdict, isLaunchAge, launchVerdict } from '../../lib/launchSnipe';
+import { smartVerdict, type SmartVerdict } from '../../lib/smartSnipe';
+import type { AutoLanes } from '../../lib/walletSnipes';
 import {
   discoverService, judge, passesFilters, sniperService,
   type ChainOption, type FeedToken, type Security, type SniperFilters, type SniperToken,
 } from '../../services/sniperService';
 
 export type AutoStrategy = 'smart' | 'filters';
+/** The lane that picked a token: the automatic filter's three, or the user's own filters. */
+export type AutoLane = 'launch' | 'curve' | 'smart' | 'filters';
+
+export const LANE_LABEL: Record<AutoLane, string> = {
+  launch: 'new launch', curve: 'pre bond', smart: 'trending', filters: 'your filters',
+};
 
 export interface AutoEvent {
   id: number;
@@ -27,6 +41,10 @@ export interface ScanSummary {
   /** Why tokens were skipped, most common first. */
   skipped: Array<[string, number]>;
   best: { symbol: string; points: number } | null;
+  /** Tokens looked at per lane in this scan. */
+  lanes?: Partial<Record<AutoLane, number>>;
+  /** Contract checks run in this scan. */
+  checks?: number;
 }
 
 interface Options {
@@ -37,21 +55,34 @@ interface Options {
   /** Names the chains covered, for the log, and restarts the loop when they change. */
   scope: string;
   filters: SniperFilters;
+  /** Lanes the automatic filter buys from. */
+  lanes: AutoLanes;
   /** Already bought or held, so never bought again. */
   isDone: (id: string) => boolean;
   /** A reason buying is not possible right now (budget, positions, locked wallet), or null. */
   blocked: () => string | null;
   /** Buys the token. Resolves true when it was bought. */
-  buy: (token: SniperToken, why: string) => Promise<boolean>;
+  buy: (token: SniperToken, why: string, lane: AutoLane) => Promise<boolean>;
 }
 
-const SCAN_MS = 30_000;
+const SCAN_MS = 20_000;
 const SECURITY_TTL = 10 * 60_000;
+/** A failed check is tried again sooner, since a new token is often not indexed at first. */
+const FAILED_CHECK_TTL = 60_000;
+/** Contract checks per lane per scan, best candidates first. Checks are cached, so coverage grows. */
+const CHECKS_PER_LANE = 4;
+/** Contract checks per scan for your own filters. */
 const CHECKS_PER_SCAN = 4;
 
 /** Groups skip reasons, so the log can say "12 already pumped" rather than list them all. */
 function category(reason: string): string {
-  if (/spike|Late buyers|move has likely happened/.test(reason)) return 'already pumped';
+  if (/spike|Late buyers|move has likely happened|most of the run/.test(reason)) return 'already pumped';
+  if (/bots/.test(reason)) return 'bot style buying';
+  if (/Mint authority|Freeze authority/.test(reason)) return 'live mint or freeze authority';
+  if (/Top 10|Holder spread|Holder count|holders$|different buyers/.test(reason)) return 'holders too concentrated or too few';
+  if (/Liquidity lock|burned or locked/.test(reason)) return 'liquidity not locked';
+  if (/days old|Too little trading/.test(reason)) return 'old or quiet token';
+  if (/too new to judge|not a new launch|Launch time unknown/.test(reason)) return 'outside the launch window';
   if (/Falling/.test(reason)) return 'falling right now';
   if (/Liquidity|thin/.test(reason)) return 'thin liquidity';
   if (/bonding curve/.test(reason)) return 'early on its bonding curve';
@@ -88,12 +119,23 @@ export function useAutoSniper(o: Options) {
     const hit = security.current.get(t.id);
     if (hit && Date.now() - hit.at < SECURITY_TTL) return hit.value;
     const value = await sniperService.security(t.chain, t.address).catch(() => null);
-    security.current.set(t.id, { at: Date.now(), value });
+    // A miss is kept for a minute only, so the next scans try again.
+    security.current.set(t.id, { at: value?.available ? Date.now() : Date.now() - SECURITY_TTL + FAILED_CHECK_TTL, value });
     return value;
   }, []);
 
+  // Which curve launchpad each chain reads next.
+  const curveTurn = useRef(new Map<string, number>());
+  const curvePad = useCallback(async (chain: ChainOption): Promise<FeedToken[]> => {
+    const pads = chain.launchpads.filter((l) => l.curve);
+    if (pads.length === 0) return [];
+    const i = curveTurn.current.get(chain.key) ?? 0;
+    curveTurn.current.set(chain.key, (i + 1) % pads.length);
+    return sniperService.feed(chain.key, pads[i % pads.length].id, 'active').then((r) => r.tokens.filter((t) => t.onCurve)).catch(() => []);
+  }, []);
+
   const scan = useCallback(async () => {
-    const { chains, strategy, filters, isDone, blocked, buy } = opts.current;
+    const { chains, strategy, filters, lanes, isDone, blocked, buy } = opts.current;
     if (busy.current) return;
     const block = blocked();
     if (block) {
@@ -115,6 +157,8 @@ export function useAutoSniper(o: Options) {
         discoverService.list('boosted', chain.key).then((r) => r.tokens).catch(() => []),
         discoverService.list('profiles', chain.key).then((r) => r.tokens).catch(() => []),
         discoverService.list('takeovers', chain.key).then((r) => r.tokens).catch(() => []),
+        // One curve launchpad per chain per scan, in turn, for the pre bond lane.
+        strategy === 'smart' && lanes.curve ? curvePad(chain) : Promise.resolve([] as FeedToken[]),
       ])));
       const metas = await discoverService.metas().then((r) => r.metas).catch(() => []);
       const active = perChain.flatMap((c) => c[0]);
@@ -122,12 +166,13 @@ export function useAutoSniper(o: Options) {
       const boosted = perChain.flatMap((c) => c[2]);
       const profiles = perChain.flatMap((c) => c[3]);
       const takeovers = perChain.flatMap((c) => c[4]);
+      const curves = perChain.flatMap((c) => c[5]);
       // The two narratives gaining most in the last hour add their tokens.
       const rising = metas.filter((m) => (m.change1h ?? 0) > 0).sort((a, b) => (b.change1h ?? 0) - (a.change1h ?? 0)).slice(0, 2);
       const metaTokens = (await Promise.all(rising.map((m) => discoverService.meta(m.slug).then((r) => r.tokens).catch(() => [])))).flat();
 
       const pool = new Map<string, { token: SniperToken; trending: boolean }>();
-      for (const t of [...active, ...fresh]) pool.set(t.id, { token: t, trending: false });
+      for (const t of [...active, ...fresh, ...curves]) pool.set(t.id, { token: t, trending: false });
       for (const t of [...boosted, ...profiles, ...takeovers, ...metaTokens]) {
         if (!byKey.has(t.chain)) continue;
         const seen = pool.get(t.id);
@@ -136,34 +181,64 @@ export function useAutoSniper(o: Options) {
       const candidates = [...pool.values()].filter(({ token }) => !isDone(token.id));
       const skipped = new Map<string, number>();
       const skip = (reason: string) => skipped.set(category(reason), (skipped.get(category(reason)) ?? 0) + 1);
-      let winners: Array<{ token: SniperToken; points: number; why: string }> = [];
+      let winners: Array<{ token: SniperToken; points: number; why: string; lane: AutoLane }> = [];
+      const laneCounts: Partial<Record<AutoLane, number>> = {};
+      let checks = 0;
 
       if (strategy === 'smart') {
+        // Each token goes to one lane: on a bonding curve, a new launch, or older.
+        const now = Date.now();
+        const laneOf = (t: SniperToken): AutoLane | null => {
+          if ('onCurve' in t && (t as FeedToken).onCurve) return lanes.curve ? 'curve' : null;
+          if (isLaunchAge(t, now)) return lanes.launch ? 'launch' : null;
+          return lanes.trending ? 'smart' : null;
+        };
+        const verdict = (lane: AutoLane, t: SniperToken, sec: Security | null, trending: boolean): SmartVerdict =>
+          lane === 'launch' ? launchVerdict(t, sec, { now, trending })
+            : lane === 'curve' ? curveVerdict(t, sec, { now, trending })
+              : smartVerdict(t, sec, { now, trending });
         // Judge with the contract check assumed clean first, then check the best few for real.
-        const assumed: Security = { available: true, riskScore: 0, riskLevel: 'low', flags: [], buyTaxPct: 0, sellTaxPct: 0, holders: null, isHoneypot: false, source: 'assumed' };
-        const first = candidates
-          .map((c) => ({ ...c, v: smartVerdict(c.token, ('security' in c.token && (c.token as FeedToken).security) || security.current.get(c.token.id)?.value || assumed, { trending: c.trending }) }))
-          .filter((c) => {
-            if (!c.v.ok) skip(c.v.reasons[0]);
-            return c.v.ok;
-          })
-          .sort((a, b) => b.v.points - a.v.points)
-          .slice(0, CHECKS_PER_SCAN);
-        for (const c of first) {
-          const sec = (c.token as FeedToken).security ?? (await securityOf(c.token));
-          const v = smartVerdict(c.token, sec, { trending: c.trending });
-          if (v.ok) winners.push({ token: c.token, points: v.points, why: v.good.slice(0, 2).join(', ') || `${v.points} points` });
-          else skip(v.reasons[0]);
+        const assumed: Security = {
+          available: true, riskScore: 0, riskLevel: 'low', flags: [], buyTaxPct: 0, sellTaxPct: 0, holders: null, isHoneypot: false,
+          mintActive: false, freezeActive: false, top10Pct: null, lpLockedPct: 100, source: 'assumed',
+        };
+        const known = (t: SniperToken): Security | null => ('security' in t && (t as FeedToken).security) || security.current.get(t.id)?.value || null;
+        const byLane = new Map<AutoLane, Array<{ token: SniperToken; trending: boolean; points: number }>>();
+        for (const c of candidates) {
+          const lane = laneOf(c.token);
+          if (!lane) continue;
+          laneCounts[lane] = (laneCounts[lane] ?? 0) + 1;
+          const sec = known(c.token);
+          // Before the real check, an unknown holder spread is assumed fine so the best get checked.
+          const guess = sec?.available ? sec : { ...assumed, top10Pct: (c.token as FeedToken).top10Pct ?? 0 };
+          const v = verdict(lane, c.token, guess, c.trending);
+          if (!v.ok) {
+            skip(v.reasons[0]);
+            continue;
+          }
+          const list = byLane.get(lane) ?? [];
+          list.push({ token: c.token, trending: c.trending, points: v.points });
+          byLane.set(lane, list);
+        }
+        for (const [lane, list] of byLane) {
+          for (const c of list.sort((a, b) => b.points - a.points).slice(0, CHECKS_PER_LANE)) {
+            const cached = known(c.token);
+            if (!cached?.available) checks += 1;
+            const sec = cached?.available ? cached : await securityOf(c.token);
+            const v = verdict(lane, c.token, sec, c.trending);
+            if (v.ok) winners.push({ token: c.token, points: v.points, lane, why: `${LANE_LABEL[lane]}: ${v.good.slice(0, 2).join(', ') || `${v.points} points`}` });
+            else skip(v.reasons[0]);
+          }
         }
       } else {
         for (const { token } of candidates) {
           if ('score' in token) {
             const v = judge(token as FeedToken, filters, byKey.get(token.chain)?.riskChecks ?? true);
-            if (v.ok) winners.push({ token, points: (token as FeedToken).score.total, why: `score ${(token as FeedToken).score.total}` });
+            if (v.ok) winners.push({ token, points: (token as FeedToken).score.total, lane: 'filters', why: `score ${(token as FeedToken).score.total}` });
             else skip(v.reasons[0]);
           } else if (winners.length < CHECKS_PER_SCAN) {
             const v = passesFilters(token, (await securityOf(token)) ?? undefined, filters);
-            if (v.ok) winners.push({ token, points: 50, why: 'passes your filters' });
+            if (v.ok) winners.push({ token, points: 50, lane: 'filters', why: 'passes your filters' });
             else skip(v.reasons[0]);
           }
         }
@@ -177,9 +252,11 @@ export function useAutoSniper(o: Options) {
         passed: winners.length,
         skipped: [...skipped.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5),
         best: best ? { symbol: best.token.symbol, points: best.points } : null,
+        lanes: laneCounts,
+        checks,
       });
       if (!best) return;
-      const ok = await buy(best.token, best.why);
+      const ok = await buy(best.token, best.why, best.lane);
       if (ok) log('buy', `Bought ${best.token.symbol} on ${byKey.get(best.token.chain)?.name ?? best.token.chain}: ${best.why}`);
     } catch (e) {
       log('error', e instanceof Error ? e.message : 'The scan failed.');
@@ -187,7 +264,7 @@ export function useAutoSniper(o: Options) {
       busy.current = false;
       setScanning(false);
     }
-  }, [log, securityOf]);
+  }, [log, securityOf, curvePad]);
 
   useEffect(() => {
     if (!o.enabled) return;
@@ -198,14 +275,15 @@ export function useAutoSniper(o: Options) {
       if (!document.hidden) await scan();
       if (live) timer = setTimeout(loop, SCAN_MS);
     };
-    log('info', `Auto sniping started with ${o.strategy === 'smart' ? 'the automatic filter' : 'your filters'} on ${o.scope}.`);
+    const laneNames = [o.lanes.launch && 'new launches', o.lanes.curve && 'pre bond tokens', o.lanes.trending && 'trending tokens'].filter(Boolean).join(', ');
+    log('info', `Auto sniping started with ${o.strategy === 'smart' ? `the automatic filter (${laneNames})` : 'your filters'} on ${o.scope}.`);
     void loop();
     return () => {
       live = false;
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [o.enabled, o.strategy, o.scope]);
+  }, [o.enabled, o.strategy, o.scope, o.lanes.launch, o.lanes.curve, o.lanes.trending]);
 
   return { events, summary, scanning, log };
 }

@@ -11,7 +11,8 @@ import type { QuickSwapDone, QuickSwapRequest } from './swap/QuickSwap';
 import { ExitPlanCard, OpenSnipe } from './ExitPlan';
 import { usePaper } from '../contexts/paper-context';
 import { usePolling } from '../hooks/usePolling';
-import { loadExit, saveExit, type ExitSettings } from '../lib/exitPlan';
+import { loadExit, saveExit, type ExitSettings, type SnipeLane } from '../lib/exitPlan';
+import { LAUNCH_SIZE_SHARE } from '../lib/launchSnipe';
 import { errorMessage } from '../services/api';
 import { MAX_MANAGED_SNIPES } from '../services/keeperService';
 import { statusService } from '../services/statusService';
@@ -21,7 +22,7 @@ import {
 } from '../services/sniperService';
 import {
   AUTO_CHAINS, MAX_OPEN_LIMIT, dueAlerts, readMode, readWalletSettings, readWalletSnipes, saveMode, saveWalletSettings, saveWalletSnipes, validSpend,
-  type AutoStrategy, type SniperMode, type WalletSettings, type WalletSnipe,
+  type AutoLanes, type AutoStrategy, type SniperMode, type WalletSettings, type WalletSnipe,
 } from '../lib/walletSnipes';
 import { useSwapWallets } from '../swap/useSwapWallets';
 import { parseAmount, toNumber } from '../swap/amount';
@@ -756,7 +757,7 @@ export function SniperPanel() {
     return { label: `Buy ${walletSettings.spend[t.chain] ?? '?'} ${chain.native.symbol}` };
   };
 
-  const paperBuy = useCallback((token: SniperToken, spend: number, note: string): boolean => {
+  const paperBuy = useCallback((token: SniperToken, spend: number, note: string, lane: SnipeLane = 'manual'): boolean => {
     if (!token.priceUsd || token.priceUsd <= 0) {
       toast.error('No live price for this token.');
       return false;
@@ -771,6 +772,8 @@ export function SniperPanel() {
       // Sold by the exit plan. The developer's share now is the mark the exit guard measures from.
       devHoldingPct: scored.developer?.holdingPct ?? undefined,
       note,
+      // Auto snipes keep the exit plan of the lane that bought them.
+      lane,
     });
     if (!r.ok) {
       toast.error(r.error);
@@ -847,14 +850,17 @@ export function SniperPanel() {
     scope: autoScope.map((c) => c.name).join(' and '),
     filters,
     isDone: (id) => autoDone.current.has(id) || Boolean(paper.account.positions[id]) || walletSnipes.some((w) => w.id === id),
+    lanes: walletSettings.autoLanes,
     blocked: autoBlocked,
-    buy: async (token, why) => {
+    buy: async (token, why, lane) => {
       let ok: boolean;
       if (mode === 'sniper') {
         ok = await sniperBuyToken(token, true, why);
       } else {
-        const spend = Math.min(filters.maxPositionUsd, walletSettings.paperBudgetUsd - paperInSnipes, paper.availableCash);
-        ok = spend >= 10 && paperBuy(token, spend, 'Auto snipe');
+        // New launches and pre bond tokens are the riskiest entries, so they buy smaller.
+        const size = lane === 'launch' || lane === 'curve' ? filters.maxPositionUsd * LAUNCH_SIZE_SHARE : filters.maxPositionUsd;
+        const spend = Math.min(size, walletSettings.paperBudgetUsd - paperInSnipes, paper.availableCash);
+        ok = spend >= 5 && paperBuy(token, spend, 'Auto snipe', lane);
       }
       if (ok) {
         autoDone.current.add(token.id);
@@ -865,6 +871,7 @@ export function SniperPanel() {
   });
   autoLog.current = autoSniper.log;
   const setStrategy = (strategy: AutoStrategy) => setWalletSettings((s) => ({ ...s, strategy }));
+  const setLanes = (autoLanes: AutoLanes) => setWalletSettings((s) => ({ ...s, autoLanes }));
 
   const runSearch = async () => {
     const q = query.trim();
@@ -1000,6 +1007,7 @@ export function SniperPanel() {
             <AutoSniperCard
               on={auto} onToggle={() => setAuto((a) => !a)} canRun={autoStartBlocked() == null} whyNot={autoStartBlocked() ? `Not ready: ${autoStartBlocked()}` : undefined}
               strategy={walletSettings.strategy} onStrategy={setStrategy}
+              lanes={walletSettings.autoLanes} onLanes={setLanes} paperMode={mode === 'paper'}
               events={autoSniper.events} summary={autoSniper.summary} scanning={autoSniper.scanning}
               scope={(
                 <div>

@@ -5,7 +5,7 @@ import {
   availableCash, bookKeeperSales, buy, cancelOrder as cancel, checkExits, markToMarket, matchOrders, newAccount, placeLimit as limit,
   sanitizeAccount, sell, type AssetMeta, type PaperAccount, type PaperFill,
 } from '../lib/paperTrading';
-import { EXIT_CHANGED_EVENT, loadExit, toPlan } from '../lib/exitPlan';
+import { EXIT_CHANGED_EVENT, loadExit, planFor } from '../lib/exitPlan';
 import { useTickers } from '../hooks/useTickers';
 import { errorMessage } from '../services/api';
 import { hasDeviceKey, keeperService, keeperStateOf, type KeeperSale } from '../services/keeperService';
@@ -117,11 +117,12 @@ export function PaperProvider({ children }: { children: ReactNode }) {
     syncing.current = true;
     let followUp = false;
     try {
-      const plan = toPlan(loadExit());
+      // Auto snipes keep their lane's plan. Every other snipe follows your own plan.
+      const settings = loadExit();
       const sentAck = pendingAck.current;
       const response = await keeperService.sync(
         held.map((p) => ({
-          key: p.key, symbol: p.symbol, qty: p.qty, entryPrice: p.avgPrice, plan,
+          key: p.key, symbol: p.symbol, qty: p.qty, entryPrice: p.avgPrice, plan: planFor(p.lane, settings),
           devHoldingPct: p.devHoldingPct, openedAt: p.openedAt, state: p.keeper,
         })),
         sentAck,

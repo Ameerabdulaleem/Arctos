@@ -11,7 +11,7 @@ export interface PaperContextType {
   totalPnlPct: number;
   positions: MarkedPosition[];
   availableCash: number;
-  buyMarket: (meta: AssetMeta, qty: number, price: number, options?: { takeProfitPct?: number; stopLossPct?: number; devHoldingPct?: number; note?: string }) => TradeResult;
+  buyMarket: (meta: AssetMeta, qty: number, price: number, options?: { takeProfitPct?: number; stopLossPct?: number; devHoldingPct?: number; note?: string; lane?: 'launch' | 'curve' | 'smart' | 'filters' | 'manual' }) => TradeResult;
   sellMarket: (key: string, qty: number, price: number) => TradeResult;
   placeLimit: (meta: AssetMeta, side: 'buy' | 'sell', price: number, qty: number) => { ok: true; order: PaperOrder } | { ok: false; error: string };
   cancelOrder: (id: string) => void;

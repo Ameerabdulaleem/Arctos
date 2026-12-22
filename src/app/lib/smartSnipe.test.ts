@@ -41,7 +41,7 @@ describe('automatic filter', () => {
     expect(smartVerdict(token({ liquidityUsd: 8000 }), clean, { now: NOW }).reasons.join()).toMatch(/Liquidity under/);
     expect(smartVerdict(token({ liquidityUsd: 40_000, marketCapUsd: 400_000 }), null, { now: NOW }).reasons.join()).toMatch(/not checked/);
     expect(smartVerdict(token({ createdAt: NOW - 3600_000 }), null, { now: NOW }).reasons.join()).toMatch(/not checked/);
-    expect(smartVerdict(token(), null, { now: NOW }).good.join()).toMatch(/deep pool/);
+    expect(smartVerdict(token(), null, { now: NOW }).reasons.join()).toMatch(/not checked/);
     expect(smartVerdict(token(), { ...clean, isHoneypot: true }, { now: NOW }).reasons.join()).toMatch(/honeypot/);
     expect(smartVerdict(token({ createdAt: NOW - 5 * 60_000 }), clean, { now: NOW }).reasons.join()).toMatch(/20 minutes/);
     expect(smartVerdict(token({ buys24h: 300, sells24h: 900 }), clean, { now: NOW }).reasons.join()).toMatch(/Sellers in control/);
@@ -52,5 +52,21 @@ describe('automatic filter', () => {
     const strong = smartVerdict(token({ buys24h: 2000, sells24h: 700, liquidityUsd: 600_000 }), clean, { now: NOW });
     const weak = smartVerdict(token({ buys24h: 1100, sells24h: 950, change1h: 1 }), clean, { now: NOW });
     expect(strong.points).toBeGreaterThan(weak.points);
+  });
+});
+
+describe('tighter automatic filter', () => {
+  it('skips old pools, quiet pools and bot style buying', () => {
+    expect(smartVerdict(token({ createdAt: NOW - 10 * 86_400_000 }), clean, { now: NOW }).reasons.join()).toMatch(/7 days/);
+    expect(smartVerdict(token({ volume24hUsd: 11_000 }), clean, { now: NOW }).reasons.join()).toMatch(/Too little trading/);
+    expect(smartVerdict(token({ buys24h: 10_000, sells24h: 600 }), clean, { now: NOW }).reasons.join()).toMatch(/bots/);
+  });
+
+  it('refuses live authorities, concentrated holders and unlocked liquidity when known', () => {
+    expect(smartVerdict(token(), { ...clean, mintActive: true }, { now: NOW }).reasons.join()).toMatch(/Mint authority/);
+    expect(smartVerdict(token(), { ...clean, freezeActive: true }, { now: NOW }).reasons.join()).toMatch(/Freeze authority/);
+    expect(smartVerdict(token(), { ...clean, top10Pct: 55 }, { now: NOW }).reasons.join()).toMatch(/Top 10/);
+    expect(smartVerdict(token(), { ...clean, lpLockedPct: 10 }, { now: NOW }).reasons.join()).toMatch(/burned or locked/);
+    expect(smartVerdict(token(), { ...clean, mintActive: false, freezeActive: false, top10Pct: 20, lpLockedPct: 100 }, { now: NOW }).ok).toBe(true);
   });
 });
