@@ -852,8 +852,8 @@ async fn on_demand_mode_serves_live_data_on_the_first_request() {
         .unwrap();
     assert_eq!(
         cache(&r),
-        "public, max-age=0, s-maxage=2",
-        "prices get a short life"
+        "public, max-age=0, s-maxage=2, stale-while-revalidate=8",
+        "prices get a short life and a short stale window"
     );
     let t: Value = r.json().await.unwrap();
     assert_eq!(t["tickers"][0]["price"], 65000.5);
@@ -892,6 +892,14 @@ async fn on_demand_mode_serves_live_data_on_the_first_request() {
     let status: Value = r.json().await.unwrap();
     assert_eq!(status["mode"], "on_demand");
     assert_eq!(status["realtime"], false);
+
+    // The quick mode check answers the same, and the CDN may keep it.
+    let r = c.get(format!("{base}/api/mode")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(cache(&r).contains("s-maxage=3600"), "{}", cache(&r));
+    let mode: Value = r.json().await.unwrap();
+    assert_eq!(mode["mode"], "on_demand");
+    assert_eq!(mode["realtime"], false);
 
     // Errors are never cached.
     let r = c
