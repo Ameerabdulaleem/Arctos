@@ -22,12 +22,20 @@ describe('display currency', () => {
   it('shows naira with its own sign, converted at the day rate', () => {
     setCurrency('NGN');
     expect(getCurrency()).toEqual({ code: 'NGN', rate: 1349.97 });
-    expect(formatUsd(10)).toBe('₦13,499.70');
-    expect(formatPrice(0.5)).toBe('₦674.99');
-    expect(formatCompactUsd(1e9)).toBe('₦1.35T');
-    expect(formatCompactUsd(2e12)).toBe('₦2700T');
+    expect(formatUsd(10)).toBe('₦13,499.70 NGN');
+    expect(formatPrice(0.5)).toBe('₦674.99 NGN');
+    expect(formatCompactUsd(1e9)).toBe('₦1.35T NGN');
+    expect(formatCompactUsd(2e12)).toBe('₦2700T NGN');
     expect(toDisplay(2)).toBeCloseTo(2699.94, 6);
     expect(currencySymbol('NGN')).toBe('₦');
+  });
+
+  it('names the currency after every converted amount, and never after dollars', () => {
+    setCurrency('NGN');
+    expect(formatPrice(null)).toBe('—');
+    setCurrency('USD');
+    expect(formatUsd(10)).toBe('$10.00');
+    expect(formatPrice(45602)).toBe('$45,602.00');
   });
 
   it('keeps dollar only amounts in dollars', () => {
@@ -38,7 +46,7 @@ describe('display currency', () => {
 
   it('writes other dollars so they cannot be mistaken for US dollars', () => {
     setCurrency('CAD');
-    expect(formatUsd(10)).toBe('CA$14.00');
+    expect(formatUsd(10)).toBe('CA$14.00 CAD');
   });
 
   it('stays in dollars until a rate exists, and ignores bad codes and rates', () => {
