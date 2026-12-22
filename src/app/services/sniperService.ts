@@ -6,6 +6,8 @@ export type SniperChain = string;
 export interface Launchpad {
   id: string;
   name: string;
+  /** True when tokens here trade on a bonding curve until they graduate. */
+  curve?: boolean;
 }
 
 export interface ChainOption {
@@ -57,6 +59,16 @@ export interface Security {
   sellTaxPct: number | null;
   holders: number | null;
   isHoneypot: boolean | null;
+  /** Mint authority (Solana) or owner minting (EVM) still live. Null when unknown. */
+  mintActive?: boolean | null;
+  /** Freeze authority still live. Solana only, null when unknown. */
+  freezeActive?: boolean | null;
+  /** Share of supply in the ten biggest ordinary wallets (pools, locks and burns left out), in percent. */
+  top10Pct?: number | null;
+  /** The biggest ordinary wallets' shares of supply, biggest first, in percent. */
+  topHolderPcts?: number[] | null;
+  /** Share of the pool's liquidity tokens burned or locked, in percent. */
+  lpLockedPct?: number | null;
   source: string;
 }
 

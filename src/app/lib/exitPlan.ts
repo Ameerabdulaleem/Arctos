@@ -19,11 +19,64 @@ export interface ExitSettings {
   devExit: boolean;
 }
 
+/** Sell what is left when the trade has not reached a small gain after a while. */
+export interface TimeLimit {
+  hours: number;
+  /** Sold only while the gain on entry is below this, in percent. */
+  minGainPct: number;
+}
+
 /** The plan in the shape the data service takes. Only switched on targets are sent. */
 export interface KeeperPlan {
   takeProfits: Array<{ level: number; gainPct: number; sellPct: number }>;
   stopLossPct: number | null;
   devExit: boolean;
+  timeLimit?: TimeLimit | null;
+}
+
+/** Which part of the sniper opened a trade. Auto snipes get their own quicker exit plans. */
+export type SnipeLane = 'launch' | 'curve' | 'smart' | 'filters' | 'manual';
+
+/**
+ * Exit plan for snipes the automatic filter picks among established tokens. The three targets,
+ * the stop loss and the developer exit guard work as in your own plan, with closer numbers, since
+ * quiet tokens rarely make the big jumps the default targets wait for.
+ */
+export const AUTO_EXIT_PLAN: KeeperPlan = {
+  takeProfits: [
+    { level: 1, gainPct: 25, sellPct: 50 },
+    { level: 2, gainPct: 60, sellPct: 30 },
+    { level: 3, gainPct: 150, sellPct: 20 },
+  ],
+  stopLossPct: 15,
+  devExit: true,
+  timeLimit: { hours: 4, minGainPct: 10 },
+};
+
+/** Exit plan for the new launch and pre bond lanes: these move fast either way, so it takes profit sooner. */
+export const LAUNCH_EXIT_PLAN: KeeperPlan = {
+  takeProfits: [
+    { level: 1, gainPct: 30, sellPct: 50 },
+    { level: 2, gainPct: 80, sellPct: 30 },
+    { level: 3, gainPct: 200, sellPct: 20 },
+  ],
+  stopLossPct: 15,
+  devExit: true,
+  timeLimit: { hours: 1, minGainPct: 10 },
+};
+
+/** The plan a trade is managed by: auto lanes use their own, everything else uses your plan. */
+export function planFor(lane: SnipeLane | undefined, settings: ExitSettings): KeeperPlan {
+  if (lane === 'launch' || lane === 'curve') return LAUNCH_EXIT_PLAN;
+  if (lane === 'smart') return AUTO_EXIT_PLAN;
+  return toPlan(settings);
+}
+
+/** A short line describing an auto lane's plan, for the screen. */
+export function describeLanePlan(plan: KeeperPlan): string {
+  const tps = plan.takeProfits.map((t) => `${t.sellPct}% at +${t.gainPct}%`).join(', ');
+  const time = plan.timeLimit ? `, and the rest after ${plan.timeLimit.hours} ${plan.timeLimit.hours === 1 ? 'hour' : 'hours'} if it is under +${plan.timeLimit.minGainPct}%` : '';
+  return `Sells ${tps}, stop loss ${plan.stopLossPct ?? 0}%${plan.devExit ? ', developer exit guard on' : ''}${time}.`;
 }
 
 export const MAX_GAIN_PCT = 100_000;

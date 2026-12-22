@@ -91,7 +91,22 @@ pub struct ExitPlan {
     /// Sell everything when the developer is seen leaving.
     #[serde(default)]
     pub dev_exit: bool,
+    /// Sell what is left when the trade has not reached a small gain after a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit: Option<TimeLimit>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeLimit {
+    /// How long the trade may run, in hours.
+    pub hours: f64,
+    /// Sold only while the gain on entry is below this, in percent.
+    pub min_gain_pct: f64,
+}
+
+/// The longest time limit a plan may set: a week.
+const MAX_TIME_LIMIT_HOURS: f64 = 168.0;
 
 fn in_range(v: f64, max: f64) -> Option<f64> {
     (v.is_finite() && v > 0.0 && v <= max).then_some(v)
@@ -125,6 +140,16 @@ impl ExitPlan {
             take_profits: levels,
             stop_loss_pct: self.stop_loss_pct.and_then(|v| in_range(v, 100.0)),
             dev_exit: self.dev_exit,
+            time_limit: self.time_limit.as_ref().and_then(|t| {
+                let hours = in_range(t.hours, MAX_TIME_LIMIT_HOURS)?;
+                let min_gain_pct = (t.min_gain_pct.is_finite()
+                    && (-100.0..=1_000.0).contains(&t.min_gain_pct))
+                .then_some(t.min_gain_pct)?;
+                Some(TimeLimit {
+                    hours,
+                    min_gain_pct,
+                })
+            }),
         }
     }
 }
@@ -207,7 +232,7 @@ impl Position {
 pub struct Execution {
     pub id: String,
     pub key: String,
-    /// `tp1`, `tp2`, `tp3`, `stop_loss` or `dev_exit`.
+    /// `tp1`, `tp2`, `tp3`, `stop_loss`, `dev_exit` or `time_limit`.
     pub rule: String,
     /// Short label for the trade history.
     pub note: String,
@@ -342,6 +367,23 @@ pub fn evaluate(
         )),
         _ => None,
     };
+    // The time limit sells what is left of a trade that has gone nowhere.
+    let full_exit = full_exit.or_else(|| {
+        let limit = p.plan.time_limit.as_ref()?;
+        let held_ms = now_ms - p.opened_at;
+        (held_ms as f64 >= limit.hours * 3_600_000.0 && gain_pct < limit.min_gain_pct).then(|| {
+            (
+                "time_limit",
+                "Time limit reached",
+                format!(
+                    "Price was {gain_pct:+.0}% after {:.0} {}, under the {:.0}% the plan waits for.",
+                    limit.hours,
+                    if limit.hours == 1.0 { "hour" } else { "hours" },
+                    limit.min_gain_pct
+                ),
+            )
+        })
+    });
     if let Some((rule, note, detail)) = full_exit {
         out.push(Execution {
             id: new_id(),
@@ -1071,7 +1113,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()
@@ -1082,7 +1124,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// The store only ever sees a hash of the browser's key, so a leaked table
 /// cannot be used to read or change anyone's trades.
-fn owner_id(device_key: &str) -> Option<String> {
+pub(crate) fn owner_id(device_key: &str) -> Option<String> {
     let ok = (32..=128).contains(&device_key.len())
         && device_key
             .bytes()
@@ -1559,6 +1601,7 @@ mod tests {
             ],
             stop_loss_pct: Some(20.0),
             dev_exit: true,
+            time_limit: None,
         }
     }
 
@@ -1905,6 +1948,42 @@ mod tests {
         assert!(again.tp_done.is_empty());
     }
 
+    fn eval_at(p: &mut Position, s: &Signals, now_ms: i64) -> Vec<Execution> {
+        let mut n = 0;
+        evaluate(p, s, now_ms, &mut || {
+            n += 1;
+            format!("id{n}")
+        })
+    }
+
+    #[test]
+    fn the_time_limit_sells_a_trade_that_went_nowhere() {
+        let mut p = position();
+        p.plan.time_limit = Some(TimeLimit {
+            hours: 4.0,
+            min_gain_pct: 10.0,
+        });
+        let four_hours = 4 * 3_600_000;
+        assert!(
+            eval_at(&mut p, &at(1.05), four_hours - 1_000).is_empty(),
+            "too soon"
+        );
+        let sold = eval_at(&mut p, &at(1.05), four_hours + 1_000);
+        assert_eq!((sold[0].rule.as_str(), sold[0].qty), ("time_limit", 1000.0));
+        assert_eq!(p.closed.as_deref(), Some("time_limit"));
+    }
+
+    #[test]
+    fn the_time_limit_leaves_a_winning_trade_alone() {
+        let mut p = position();
+        p.plan.time_limit = Some(TimeLimit {
+            hours: 1.0,
+            min_gain_pct: 10.0,
+        });
+        assert!(eval_at(&mut p, &at(1.15), 10 * 3_600_000).is_empty());
+        assert!(p.closed.is_none());
+    }
+
     #[test]
     fn plans_are_cleaned_before_use() {
         let raw = ExitPlan {
@@ -1942,6 +2021,10 @@ mod tests {
             ],
             stop_loss_pct: Some(-3.0),
             dev_exit: true,
+            time_limit: Some(TimeLimit {
+                hours: 500.0,
+                min_gain_pct: 10.0,
+            }),
         };
         let clean = raw.sanitized();
         assert_eq!(
@@ -1953,6 +2036,7 @@ mod tests {
             [(1, 80.0), (2, 400.0)]
         );
         assert_eq!(clean.stop_loss_pct, None);
+        assert_eq!(clean.time_limit, None, "a limit past a week is dropped");
     }
 
     fn client(key: &str, qty: f64) -> ClientPosition {

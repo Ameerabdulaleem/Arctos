@@ -20,6 +20,8 @@ export interface PaperPosition {
   devHoldingPct?: number;
   /** Sniper trades: the state the trade keeper returned last, sent back to it on the next sync. */
   keeper?: Record<string, unknown>;
+  /** Sniper trades: which part of the sniper opened it, which picks its exit plan. */
+  lane?: 'launch' | 'curve' | 'smart' | 'filters' | 'manual';
 }
 
 export interface PaperOrder {
@@ -106,7 +108,7 @@ export function buy(
   qty: number,
   price: number,
   now: number,
-  options: { takeProfitPct?: number; stopLossPct?: number; devHoldingPct?: number; note?: string } = {},
+  options: { takeProfitPct?: number; stopLossPct?: number; devHoldingPct?: number; note?: string; lane?: PaperPosition['lane'] } = {},
 ): TradeResult {
   const invalid = validQtyPrice(qty, price);
   if (invalid) return { ok: false, error: invalid };
@@ -130,6 +132,7 @@ export function buy(
     stopLossPct: options.stopLossPct ?? existing?.stopLossPct,
     devHoldingPct: existing?.devHoldingPct ?? options.devHoldingPct,
     keeper: existing?.keeper,
+    lane: existing?.lane ?? options.lane,
   };
   const fill: PaperFill = {
     id: newId(), key: meta.key, symbol: meta.symbol, side: 'buy', qty, price, feeUsd: fee, time: now,
@@ -369,6 +372,7 @@ export function sanitizeAccount(raw: unknown): PaperAccount | null {
       stopLossPct: num(o.stopLossPct) ?? undefined,
       devHoldingPct: num(o.devHoldingPct) ?? undefined,
       keeper: keeperState(o.keeper, key),
+      lane: o.lane === 'launch' || o.lane === 'curve' || o.lane === 'smart' || o.lane === 'filters' || o.lane === 'manual' ? o.lane : undefined,
     };
   }
   const orders: PaperOrder[] = [];

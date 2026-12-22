@@ -31,6 +31,18 @@ const SETTINGS_KEY = 'arctos_sniper_wallet_settings';
 export type SniperMode = 'paper' | 'wallet' | 'sniper';
 export type AutoStrategy = 'smart' | 'filters';
 
+/** Which lanes the automatic filter buys from. */
+export interface AutoLanes {
+  /** Tokens 5 to 60 minutes old with an ordinary pool. */
+  launch: boolean;
+  /** Tokens still on a launchpad's bonding curve, before they graduate. */
+  curve: boolean;
+  /** Older and trending tokens from the busiest pools and DexScreener's lists. */
+  trending: boolean;
+}
+
+export const DEFAULT_AUTO_LANES: AutoLanes = { launch: true, curve: true, trending: false };
+
 export interface WalletSettings {
   /** Native coin spent per buy, by sniper chain key. */
   spend: Record<string, string>;
@@ -47,6 +59,8 @@ export interface WalletSettings {
   autoChains: string[];
   /** The most snipes auto sniping keeps open at once. */
   maxOpen: number;
+  /** Lanes the automatic filter buys from. */
+  autoLanes: AutoLanes;
 }
 
 /** The highest limit on open snipes; the keeper manages this many per browser. */
@@ -64,6 +78,7 @@ export const DEFAULT_WALLET_SETTINGS: WalletSettings = {
   sniperSpendEvm: { bsc: '0.01', base: '0.002', ethereum: '0.005', arbitrum: '0.002', polygon: '5', avalanche: '0.2', optimism: '0.002', linea: '0.002', sonic: '5' },
   autoChains: ['solana', 'bsc'],
   maxOpen: 5,
+  autoLanes: DEFAULT_AUTO_LANES,
 };
 
 function read(key: string): unknown {
@@ -131,7 +146,19 @@ export function readWalletSettings(): WalletSettings {
     sniperSpendEvm,
     autoChains: autoChains.length ? autoChains : DEFAULT_WALLET_SETTINGS.autoChains,
     maxOpen: Number.isInteger(maxOpen) && maxOpen >= 1 && maxOpen <= MAX_OPEN_LIMIT ? maxOpen : DEFAULT_WALLET_SETTINGS.maxOpen,
+    autoLanes: readLanes(raw?.autoLanes),
   };
+}
+
+function readLanes(raw: unknown): AutoLanes {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const lanes = {
+    launch: typeof r.launch === 'boolean' ? r.launch : DEFAULT_AUTO_LANES.launch,
+    curve: typeof r.curve === 'boolean' ? r.curve : DEFAULT_AUTO_LANES.curve,
+    trending: typeof r.trending === 'boolean' ? r.trending : DEFAULT_AUTO_LANES.trending,
+  };
+  // At least one lane stays on, or the automatic filter would never buy.
+  return lanes.launch || lanes.curve || lanes.trending ? lanes : DEFAULT_AUTO_LANES;
 }
 
 export function saveWalletSettings(s: WalletSettings) {

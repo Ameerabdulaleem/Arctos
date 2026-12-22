@@ -25,7 +25,10 @@ use sqlx::{
 };
 
 /// The versioned schema, oldest first.
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_arctos_schema.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_arctos_schema.sql")),
+    (2, include_str!("../migrations/0002_snipe_journal.sql")),
+];
 
 /// An arbitrary number that names the migration lock in PostgreSQL.
 const MIGRATION_LOCK: i64 = 0x4152_4354_4f53;

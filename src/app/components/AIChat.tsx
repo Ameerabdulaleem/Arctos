@@ -3,6 +3,7 @@ import { ArrowClockwise, CaretDown, Check, Copy, Lightbulb, Newspaper, PaperPlan
 import { IconTile, Pill } from './ui/common';
 import { useAIContext } from '../hooks/useAIContext';
 import { useConnectedWallets } from '../hooks/useConnectedWallets';
+import { clearHistory, loadHistory, saveHistory } from '../lib/chatHistory';
 import { useWalletPnlReport } from '../lib/walletPnlReport';
 import { usePolling } from '../hooks/usePolling';
 import { useTickers } from '../hooks/useTickers';
@@ -82,7 +83,18 @@ export function AIChat() {
   const pnlReport = useWalletPnlReport(connected.find((w) => w.kind === 'solana')?.address ?? null);
   const ai = useAIContext(connected, portfolios.data, pnlReport);
 
-  const [messages, setMessages] = useState<Message[]>([WELCOME]);
+  // The conversation is kept in this browser, so leaving the page and coming back keeps it.
+  const [messages, setMessages] = useState<Message[]>(() => {
+    const saved = loadHistory().filter((m) => m.id !== WELCOME.id);
+    return [WELCOME, ...saved];
+  });
+  useEffect(() => {
+    saveHistory(messages.filter((m) => m.id !== WELCOME.id));
+  }, [messages]);
+  const clearChat = useCallback(() => {
+    clearHistory();
+    setMessages([WELCOME]);
+  }, []);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
@@ -180,7 +192,7 @@ export function AIChat() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {messages.length > 1 && <button onClick={() => setMessages([WELCOME])} className="btn btn-ghost btn-sm"><Trash className="h-3.5 w-3.5" aria-hidden />Clear</button>}
+          {messages.length > 1 && <button onClick={clearChat} title="Clears the chat saved in this browser" className="btn btn-ghost btn-sm"><Trash className="h-3.5 w-3.5" aria-hidden />Clear</button>}
           {status.loading && !status.data ? <Pill tone="zinc">Checking</Pill> : configured ? <Pill tone="green"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />Connected</Pill> : <Pill tone="amber">Not configured</Pill>}
         </div>
       </div>

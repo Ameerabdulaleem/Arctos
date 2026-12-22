@@ -192,6 +192,19 @@ pub struct Security {
     pub sell_tax_pct: Option<f64>,
     pub holders: Option<u64>,
     pub is_honeypot: Option<bool>,
+    /// Whether the mint authority (Solana) or owner minting (EVM) is still live.
+    pub mint_active: Option<bool>,
+    /// Whether the freeze authority is still live. Solana only.
+    pub freeze_active: Option<bool>,
+    /// Share of supply held by the ten biggest ordinary wallets, in percent.
+    /// Locked wallets and labelled ones (pools, burn addresses) are left out.
+    pub top10_pct: Option<f64>,
+    /// The biggest ordinary wallets' shares of supply, biggest first, in
+    /// percent (up to eleven). On a bonding curve the biggest is usually the
+    /// curve itself, which the app leaves out.
+    pub top_holder_pcts: Option<Vec<f64>>,
+    /// Share of the pool's liquidity tokens that are burned or locked, in percent.
+    pub lp_locked_pct: Option<f64>,
     pub source: &'static str,
 }
 
@@ -206,6 +219,11 @@ impl Security {
             sell_tax_pct: None,
             holders: None,
             is_honeypot: None,
+            mint_active: None,
+            freeze_active: None,
+            top10_pct: None,
+            top_holder_pcts: None,
+            lp_locked_pct: None,
             source: "GoPlus",
         }
     }
@@ -531,6 +549,128 @@ fn level_for(score: u32) -> &'static str {
     }
 }
 
+/// A number GoPlus sends as text or as a number.
+fn loose_num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+    .filter(|n| n.is_finite())
+}
+
+fn loose_flag(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => s == "1",
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::Bool(b)) => *b,
+        _ => false,
+    }
+}
+
+const BURN_ADDRESSES: [&str; 3] = [
+    "0x000000000000000000000000000000000000dead",
+    "0x0000000000000000000000000000000000000000",
+    "11111111111111111111111111111111",
+];
+
+/// The biggest ordinary wallets' shares of supply, biggest first, in percent.
+///
+/// GoPlus lists holders biggest first with `percent` as a fraction of supply.
+/// Locked wallets and wallets GoPlus labels (pools, exchanges, burn
+/// addresses) are skipped, since a pool holding half the supply is normal.
+pub fn top_holder_shares(entry: &Value) -> Option<Vec<f64>> {
+    let holders = entry.get("holders")?.as_array()?;
+    if holders.is_empty() {
+        return None;
+    }
+    let shares = holders
+        .iter()
+        .filter(|h| {
+            let tagged = h
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| !t.trim().is_empty());
+            let address = h
+                .get("address")
+                .or_else(|| h.get("account"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !tagged
+                && !loose_flag(h.get("is_locked"))
+                && !BURN_ADDRESSES.contains(&address.as_str())
+        })
+        .filter_map(|h| loose_num(h.get("percent")))
+        .map(|f| (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0)
+        .take(11)
+        .collect();
+    Some(shares)
+}
+
+/// Share of supply held by the ten biggest ordinary wallets, in percent.
+pub fn top_holder_pct(entry: &Value) -> Option<f64> {
+    let shares = top_holder_shares(entry)?;
+    let total: f64 = shares.iter().take(10).sum();
+    Some((total.min(100.0) * 10.0).round() / 10.0)
+}
+
+/// Share of the liquidity tokens that are burned or locked, in percent.
+pub fn lp_locked_pct(entry: &Value) -> Option<f64> {
+    if let Some(lp) = entry
+        .get("lp_holders")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let mut total = 0.0;
+        let mut locked = 0.0;
+        for h in lp {
+            let Some(share) = loose_num(h.get("percent")).map(|f| f.clamp(0.0, 1.0)) else {
+                continue;
+            };
+            let address = h
+                .get("address")
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let tag = h
+                .get("tag")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            total += share;
+            if loose_flag(h.get("is_locked"))
+                || BURN_ADDRESSES.contains(&address.as_str())
+                || tag.contains("null")
+                || tag.contains("dead")
+                || tag.contains("burn")
+            {
+                locked += share;
+            }
+        }
+        if total > 0.0 {
+            return Some(((locked / total).min(1.0) * 1000.0).round() / 10.0);
+        }
+    }
+    // Solana: GoPlus reports how much of each pool's liquidity was burned.
+    let burned = entry
+        .get("dex")
+        .and_then(|d| d.as_array())?
+        .iter()
+        .filter_map(|d| loose_num(d.get("burn_percent")))
+        .map(|v| {
+            if v > 1.0 {
+                v.min(100.0)
+            } else {
+                v.max(0.0) * 100.0
+            }
+        })
+        .fold(None, |best: Option<f64>, v| {
+            Some(best.map_or(v, |b| b.max(v)))
+        })?;
+    Some((burned * 10.0).round() / 10.0)
+}
+
 /// Scores one EVM token entry from GoPlus. Higher means riskier.
 pub fn score_evm(entry: &Value) -> Security {
     let mut score = 0u32;
@@ -559,7 +699,8 @@ pub fn score_evm(entry: &Value) -> Security {
     if entry.get("is_open_source").and_then(|v| v.as_str()) == Some("0") {
         add(15, "Contract source is not verified");
     }
-    if flag(entry.get("is_mintable")) {
+    let mintable = flag(entry.get("is_mintable"));
+    if mintable {
         add(15, "Owner can mint new tokens");
     }
     if flag(entry.get("is_proxy")) {
@@ -600,6 +741,11 @@ pub fn score_evm(entry: &Value) -> Security {
         sell_tax_pct: sell_tax,
         holders,
         is_honeypot: Some(honeypot),
+        mint_active: Some(mintable),
+        freeze_active: None,
+        top10_pct: top_holder_pct(entry),
+        top_holder_pcts: top_holder_shares(entry),
+        lp_locked_pct: lp_locked_pct(entry),
         source: "GoPlus",
     }
 }
@@ -619,10 +765,12 @@ pub fn score_solana(entry: &Value) -> Security {
         score += points;
         flags.push(text.to_string());
     };
-    if status("mintable") {
+    let mintable = status("mintable");
+    let freezable = status("freezable");
+    if mintable {
         add(25, "Mint authority is still active");
     }
-    if status("freezable") {
+    if freezable {
         add(25, "Freeze authority is still active");
     }
     if status("closable") {
@@ -658,6 +806,11 @@ pub fn score_solana(entry: &Value) -> Security {
         sell_tax_pct: None,
         holders,
         is_honeypot: None,
+        mint_active: entry.get("mintable").map(|_| mintable),
+        freeze_active: entry.get("freezable").map(|_| freezable),
+        top10_pct: top_holder_pct(entry),
+        top_holder_pcts: top_holder_shares(entry),
+        lp_locked_pct: lp_locked_pct(entry),
         source: "GoPlus",
     }
 }
@@ -1138,5 +1291,42 @@ mod tests {
             &json!({"mintable":{"status":"0"},"freezable":{"status":"0"},"transfer_fee":{}}),
         );
         assert_eq!(ok.risk_level, "low");
+    }
+
+    #[test]
+    fn solana_authorities_are_read_as_flags() {
+        let s = score_solana(&json!({"mintable":{"status":"0"},"freezable":{"status":"1"}}));
+        assert_eq!((s.mint_active, s.freeze_active), (Some(false), Some(true)));
+        // Unknown stays unknown, never safe.
+        let sparse = score_solana(&json!({}));
+        assert_eq!((sparse.mint_active, sparse.freeze_active), (None, None));
+    }
+
+    #[test]
+    fn top_holders_skip_pools_locked_and_burn_wallets() {
+        let e = json!({"holders": [
+            {"address": "pool", "percent": "0.45", "tag": "Raydium pool"},
+            {"address": "0x000000000000000000000000000000000000dead", "percent": "0.20"},
+            {"address": "locker", "percent": "0.10", "is_locked": 1},
+            {"address": "a", "percent": "0.08"},
+            {"address": "b", "percent": 0.05},
+            {"address": "c", "percent": "0.02"}
+        ]});
+        assert_eq!(top_holder_pct(&e), Some(15.0));
+        assert_eq!(top_holder_pct(&json!({})), None);
+        assert_eq!(top_holder_pct(&json!({"holders": []})), None);
+    }
+
+    #[test]
+    fn liquidity_lock_reads_lp_holders_then_solana_burns() {
+        let evm = json!({"lp_holders": [
+            {"address": "0x000000000000000000000000000000000000dead", "percent": "0.6"},
+            {"address": "locker", "percent": "0.3", "is_locked": 1},
+            {"address": "dev", "percent": "0.1", "is_locked": 0}
+        ]});
+        assert_eq!(lp_locked_pct(&evm), Some(90.0));
+        let sol = json!({"dex": [{"burn_percent": "100"}, {"burn_percent": "0.4"}]});
+        assert_eq!(lp_locked_pct(&sol), Some(100.0));
+        assert_eq!(lp_locked_pct(&json!({})), None);
     }
 }

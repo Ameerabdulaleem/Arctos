@@ -1720,11 +1720,26 @@ async fn the_database_is_shared_by_every_copy_of_the_service() {
     .await
     .unwrap();
     assert_eq!((launches, tokens), (3, 3));
-    let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM arctos.schema_migrations")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(versions, vec![1], "the schema was applied exactly once");
+    let versions: Vec<i32> =
+        sqlx::query_scalar("SELECT version FROM arctos.schema_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        versions,
+        vec![1, 2],
+        "each migration was applied exactly once"
+    );
+    let journal: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_tables WHERE schemaname = 'arctos' AND tablename = 'snipe_journal' AND rowsecurity",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        journal, 1,
+        "the snipe journal exists with row level security on"
+    );
 
     // Signups are stored, once per address, with a real position.
     let email = format!(
