@@ -12,7 +12,6 @@ import { ExitPlanCard, OpenSnipe } from './ExitPlan';
 import { usePaper } from '../contexts/paper-context';
 import { usePolling } from '../hooks/usePolling';
 import { loadExit, saveExit, type ExitSettings, type SnipeLane } from '../lib/exitPlan';
-import { LAUNCH_SIZE_SHARE } from '../lib/launchSnipe';
 import { errorMessage } from '../services/api';
 import { MAX_MANAGED_SNIPES } from '../services/keeperService';
 import { statusService } from '../services/statusService';
@@ -867,10 +866,9 @@ export function SniperPanel() {
       if (mode === 'sniper') {
         ok = await sniperBuyToken(token, true, why);
       } else {
-        // New launches and pre bond tokens are the riskiest entries, so they buy smaller.
-        const size = lane === 'launch' || lane === 'curve' ? filters.maxPositionUsd * LAUNCH_SIZE_SHARE : filters.maxPositionUsd;
-        const spend = Math.min(size, walletSettings.paperBudgetUsd - paperInSnipes, paper.availableCash);
-        ok = spend >= 5 && paperBuy(token, spend, 'Auto snipe', lane, info);
+        // Every lane buys your full snipe size.
+        const spend = Math.min(filters.maxPositionUsd, walletSettings.paperBudgetUsd - paperInSnipes, paper.availableCash);
+        ok = spend >= 10 && paperBuy(token, spend, 'Auto snipe', lane, info);
       }
       if (ok) {
         autoDone.current.add(token.id);
