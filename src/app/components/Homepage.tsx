@@ -196,14 +196,6 @@ export function Homepage({ onLaunch, onOpenWaitlist, onOpenWallet }: Props) {
                 <Wallet className="h-[18px] w-[18px]" aria-hidden /> Connect wallet
               </button>
             </div>
-            <ul className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm text-zinc-400">
-              {['No sign up needed', 'No wallet required', 'Every number from a live source'].map((point) => (
-                <li key={point} className="flex items-center gap-1.5">
-                  <CheckCircle className="h-4 w-4 text-emerald-300" weight="fill" aria-hidden /> {point}
-                </li>
-              ))}
-            </ul>
-
             <div className="mt-9">
               <p className="eyebrow mb-2.5">Get product updates</p>
               <WaitlistForm />
