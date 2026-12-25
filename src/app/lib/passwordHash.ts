@@ -1,7 +1,11 @@
 // Salted PBKDF2 hashing using the browser's Web Crypto API. Used so locally stored accounts never
 // hold a plaintext password. This is device local storage, not a replacement for a real server.
 
-const ITERATIONS = 310_000;
+/** OWASP's current guidance for PBKDF2 with SHA-256. Older records keep their own count until rehashed. */
+export const PASSWORD_ITERATIONS = 600_000;
+/** A stored count outside this range is treated as a damaged record. */
+const MIN_ITERATIONS = 1_000;
+const MAX_ITERATIONS = 5_000_000;
 
 function toBase64(bytes: Uint8Array): string {
   let s = '';
@@ -26,7 +30,7 @@ export interface PasswordRecord {
   iterations: number;
 }
 
-export async function hashPassword(password: string, iterations = ITERATIONS): Promise<PasswordRecord> {
+export async function hashPassword(password: string, iterations = PASSWORD_ITERATIONS): Promise<PasswordRecord> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const hash = await derive(password, salt, iterations);
   return { salt: toBase64(salt), hash: toBase64(hash), iterations };
@@ -40,7 +44,13 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+/** True when a record was hashed with fewer rounds than today's, so it should be hashed again. */
+export function needsRehash(record: PasswordRecord): boolean {
+  return !Number.isInteger(record.iterations) || record.iterations < PASSWORD_ITERATIONS;
+}
+
 export async function verifyPassword(password: string, record: PasswordRecord): Promise<boolean> {
+  if (!Number.isInteger(record.iterations) || record.iterations < MIN_ITERATIONS || record.iterations > MAX_ITERATIONS) return false;
   try {
     const hash = await derive(password, fromBase64(record.salt), record.iterations);
     return timingSafeEqual(hash, fromBase64(record.hash));

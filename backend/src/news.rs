@@ -13,8 +13,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use quick_xml::{
+    escape::resolve_predefined_entity,
     events::{BytesStart, Event},
-    Reader,
+    Reader, XmlVersion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +99,7 @@ fn attr(e: &BytesStart, key: &[u8]) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == key)
-        .and_then(|a| a.unescape_value().ok())
+        .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
         .map(|v| v.into_owned())
 }
 
@@ -151,8 +152,23 @@ fn parse_items(xml: &str) -> Vec<RawItem> {
                 }
             }
             Ok(Event::Text(t)) => {
-                if let (Some(item), Ok(text)) = (current.as_mut(), t.unescape()) {
+                if let (Some(item), Ok(text)) = (current.as_mut(), t.decode()) {
                     push_text(item, &tag, &text);
+                }
+            }
+            // Entity and character references (`&amp;`, `&#8217;`) arrive as their own events.
+            Ok(Event::GeneralRef(r)) => {
+                if let Some(item) = current.as_mut() {
+                    let text = match r.resolve_char_ref() {
+                        Ok(Some(c)) => Some(c.to_string()),
+                        _ => r
+                            .decode()
+                            .ok()
+                            .and_then(|name| resolve_predefined_entity(&name).map(str::to_string)),
+                    };
+                    if let Some(text) = text {
+                        push_text(item, &tag, &text);
+                    }
                 }
             }
             Ok(Event::CData(c)) => {
@@ -722,6 +738,21 @@ mod tests {
   <pubDate>Mon, 01 Dec 2025 11:00:00 +0000</pubDate>
 </item>
 </channel></rss>"#;
+
+    #[test]
+    fn entity_and_character_references_are_kept() {
+        let xml = r#"<rss><channel><item><title>Tom &amp; Jerry&#8217;s &#x41;BC &lt;deal&gt;</title>
+<link>https://example.com/x?a=1&amp;b=2</link>
+<enclosure url="https://example.com/i.jpg?w=1&amp;h=2"/></item></channel></rss>"#;
+        let items = parse_items(xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Tom & Jerry\u{2019}s ABC <deal>");
+        assert_eq!(items[0].link, "https://example.com/x?a=1&b=2");
+        assert_eq!(
+            items[0].image.as_deref(),
+            Some("https://example.com/i.jpg?w=1&h=2")
+        );
+    }
 
     #[test]
     fn parses_cleans_and_filters() {

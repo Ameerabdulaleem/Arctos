@@ -27,6 +27,18 @@ function transfer(from: PublicKey): Uint8Array {
   return new VersionedTransaction(msg).serialize();
 }
 
+
+/** Encrypts bytes the way wallets were sealed before the round count was stored: 310,000 rounds. */
+async function legacySeal(password: string, bytes: Uint8Array): Promise<{ salt: string; iv: string; data: string }> {
+  const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310_000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes as BufferSource));
+  return { salt: b64(salt), iv: b64(iv), data: b64(data) };
+}
+
 describe('sniper wallet', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -68,4 +80,30 @@ describe('sniper wallet', () => {
     w.lockSniperWallet();
     await expect(w.signWithSniper(transfer(new PublicKey(address)))).rejects.toThrow(/Unlock/);
   }, 20_000);
+
+  it('keeps opening a wallet sealed the old way, and seals it again at 600,000 rounds', async () => {
+    const kp = Keypair.generate();
+    const sealed = await legacySeal('old wallet password', kp.secretKey);
+    localStorage.setItem('arctos_sniper_wallet_v1', JSON.stringify({ v: 1, address: kp.publicKey.toBase58(), ...sealed, createdAt: 1, backedUp: true }));
+    const w = await load();
+    await expect(w.unlockSniperWallet('wrong password')).rejects.toThrow(/Wrong password/);
+    await w.unlockSniperWallet('old wallet password');
+    const stored = JSON.parse(localStorage.getItem('arctos_sniper_wallet_v1') ?? '{}');
+    expect(stored.rounds).toBe(600_000);
+    expect(stored.data).not.toBe(sealed.data);
+    expect(stored.address).toBe(kp.publicKey.toBase58());
+    expect(stored.backedUp).toBe(true);
+    // The upgraded copy opens with the same password and holds the very same key.
+    w.lockSniperWallet();
+    expect(decode58(await w.exportSniperSecret('old wallet password'))).toEqual(kp.secretKey);
+    await w.unlockSniperWallet('old wallet password');
+    expect(w.sniperAddress()).toBe(kp.publicKey.toBase58());
+  }, 30_000);
+
+  it('seals new wallets at 600,000 rounds', async () => {
+    const w = await load();
+    await w.createSniperWallet('correct horse battery');
+    expect(JSON.parse(localStorage.getItem('arctos_sniper_wallet_v1') ?? '{}').rounds).toBe(600_000);
+  }, 20_000);
+
 });

@@ -8,17 +8,14 @@ import {
   type WalletConnection,
   type WalletType,
 } from '../services/walletService';
-import { hashPassword, verifyPassword, type PasswordRecord } from '../lib/passwordHash';
+import { hashPassword, needsRehash, verifyPassword } from '../lib/passwordHash';
+import { hashLegacyAccounts, type StoredAccount } from '../lib/legacyAccounts';
 
 const USER_KEY = 'arctos_user';
 const ACCOUNTS_KEY = 'arctos_accounts_v2';
 const LEGACY_ACCOUNTS_KEY = 'arctos_accounts';
 const MIN_PASSWORD = 8;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-interface StoredAccount extends PasswordRecord {
-  createdAt: string;
-}
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -54,6 +51,20 @@ const failures = new Map<string, { count: number; until: number }>();
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(loadUser);
   const stopWatching = useRef<() => void>(() => {});
+
+  // Plain text passwords left by older builds are hashed as soon as the app loads, then deleted.
+  useEffect(() => {
+    const legacy = readJson<Record<string, { password?: unknown }>>(LEGACY_ACCOUNTS_KEY, {});
+    if (Object.keys(legacy).length === 0) return;
+    void hashLegacyAccounts(legacy, readJson<Record<string, StoredAccount>>(ACCOUNTS_KEY, {})).then((accounts) => {
+      writeJson(ACCOUNTS_KEY, accounts);
+      try {
+        localStorage.removeItem(LEGACY_ACCOUNTS_KEY);
+      } catch {
+        /* storage unavailable */
+      }
+    });
+  }, []);
 
   const applyConnection = useCallback((c: WalletConnection) => {
     setUser({ authMethod: 'wallet', walletAddress: c.address, walletType: c.walletType, walletKind: c.kind, chainId: c.chainId });
@@ -152,6 +163,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error('Email or password is not correct.');
     }
     failures.delete(email);
+    // Records made with fewer rounds than today's are hashed again now that the password is known.
+    if (account && needsRehash(account)) {
+      const latest = readJson<Record<string, StoredAccount>>(ACCOUNTS_KEY, {});
+      latest[email] = { ...(await hashPassword(password)), createdAt: account.createdAt };
+      writeJson(ACCOUNTS_KEY, latest);
+    }
     setUser({ authMethod: 'email', email });
   }, []);
 
