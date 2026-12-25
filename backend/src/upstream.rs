@@ -55,6 +55,8 @@ pub struct Upstream {
     /// a key which must only ever reach the host it is meant for.
     keyed: reqwest::Client,
     health: Arc<RwLock<HashMap<String, SourceHealth>>>,
+    /// Configured secrets, scrubbed from the errors kept for `/api/status`.
+    secrets: Arc<Vec<String>>,
 }
 
 impl Upstream {
@@ -68,7 +70,30 @@ impl Upstream {
                 .build()
                 .expect("failed to build HTTP client"),
             health: Arc::new(RwLock::new(HashMap::new())),
+            secrets: Arc::new(Vec::new()),
         }
+    }
+
+    /// Secrets that must never appear in what `/api/status` shows: every configured key, token
+    /// and password. A provider's error text is scrubbed of them before it is kept.
+    pub fn redacting(mut self, secrets: Vec<String>) -> Self {
+        let mut list: Vec<String> = secrets.into_iter().filter(|s| s.len() >= 8).collect();
+        // Longest first, so a secret that contains another is removed whole.
+        list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        list.dedup();
+        self.secrets = Arc::new(list);
+        self
+    }
+
+    /// The text with every configured secret replaced.
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for s in self.secrets.iter() {
+            if out.contains(s.as_str()) {
+                out = out.replace(s.as_str(), "[redacted]");
+            }
+        }
+        out
     }
 
     fn builder() -> reqwest::ClientBuilder {
@@ -126,8 +151,11 @@ impl Upstream {
             Err(e) => {
                 entry.ok = false;
                 entry.failures = entry.failures.saturating_add(1);
-                let mut msg = e.to_string();
-                msg.truncate(240);
+                let mut msg = self.redact(&e.to_string());
+                // Cut on a character boundary, so a long message never panics.
+                if let Some((cut, _)) = msg.char_indices().nth(240) {
+                    msg.truncate(cut);
+                }
                 entry.last_error = Some(msg);
             }
         }
@@ -455,6 +483,35 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_errors_never_show_a_configured_secret() {
+        let up = Upstream::new().redacting(vec![
+            "sk-live-abcdefghijklmnop".into(),
+            "short".into(),
+            "sk-live-abcdefghijklmnop-and-more".into(),
+        ]);
+        up.note(
+            "provider",
+            Err("http 401: key sk-live-abcdefghijklmnop-and-more and sk-live-abcdefghijklmnop refused, short ok".into()),
+        );
+        let e = up.snapshot()[0].last_error.clone().unwrap();
+        assert!(!e.contains("sk-live"), "{e}");
+        assert!(
+            e.contains("[redacted] and [redacted] refused, short ok"),
+            "{e}"
+        );
+        // A long message with multi byte text is cut on a character boundary, never in the middle.
+        up.note("other", Err("€".repeat(400)));
+        let e = up
+            .snapshot()
+            .into_iter()
+            .find(|s| s.name == "other")
+            .unwrap()
+            .last_error
+            .unwrap();
+        assert!(e.chars().count() <= 260);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]

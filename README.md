@@ -378,7 +378,11 @@ The function runs in Frankfurt (`fra1` in `vercel.json`). Binance refuses reques
 * A failed contract risk check is shown as "no risk data", never as "safe".
 * Swap transactions are checked before any wallet prompt: exact approvals only to the contract being called, no unexpected native coin, the right chain, the right sender and recipient. See [Swaps and bridges](#swaps-and-bridges). Swap provider keys never reach the browser.
 * The DexScreener chart is the only page allowed in a frame (`frame-src https://dexscreener.com`), and it runs sandboxed without access to the site.
-* Never commit `.env` files. Rotate any key that was ever exposed, including SMTP credentials from earlier versions of this project.
+* Keeper data is per browser: each browser makes a random 256 bit key, the database only stores its SHA-256 hash, and every query is limited to that owner, so nobody can read or change another person's trades. The tables have row level security on and no grants to Supabase's public roles.
+* `/api/status` shows each provider's last error, scrubbed of every configured key, token, password and keyed RPC address.
+* Passwords for local accounts and the sniper wallets' keys are protected with PBKDF2 (SHA-256, 600,000 rounds). Accounts and wallets from older versions are upgraded the next time they sign in or unlock, and plain text passwords left by the first versions are hashed as soon as the app loads.
+* The background trade check (`/api/sniper/keeper/tick`) should be locked with `CRON_SECRET`: set it in Vercel, as the GitHub repository secret `CRON_SECRET`, and in Supabase Vault under the name `arctos_cron_secret`, all with the same value.
+* Never commit `.env` files, and never give a key a `VITE_` name: those are copied into the public site. Rotate any key that was ever exposed, including SMTP credentials from earlier versions of this project.
 
 ## Tests
 

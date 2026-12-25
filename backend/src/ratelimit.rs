@@ -106,7 +106,8 @@ fn bucket_for(method: &Method, path: &str) -> Bucket {
         Bucket::Waitlist
     } else if path.starts_with("/api/portfolio") {
         Bucket::Portfolio
-    } else if path.starts_with("/api/sniper/keeper") {
+    } else if path.starts_with("/api/sniper/keeper") || path.starts_with("/api/sniper/journal") {
+        // Both write to the database for one browser, so they share the tighter limit.
         Bucket::Keeper
     } else if ["/api/relay/", "/api/zerox/", "/api/squid/"]
         .iter()
@@ -185,5 +186,18 @@ mod tests {
             bucket_for(&Method::GET, "/api/sniper/feed"),
             Bucket::General
         );
+    }
+
+    #[test]
+    fn database_writes_share_the_tighter_limit() {
+        assert_eq!(
+            bucket_for(&Method::POST, "/api/sniper/journal"),
+            Bucket::Keeper
+        );
+        assert_eq!(
+            bucket_for(&Method::POST, "/api/sniper/keeper/sync"),
+            Bucket::Keeper
+        );
+        assert_eq!(bucket_for(&Method::GET, "/api/news"), Bucket::General);
     }
 }

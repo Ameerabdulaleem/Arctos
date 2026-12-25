@@ -324,6 +324,44 @@ impl Config {
     }
 
     /// True when browsers on any origin may call the API (local development only).
+    /// Every configured secret value: keys, tokens, passwords, and URLs that can carry a key.
+    /// Used to scrub them from anything the service shows in public, such as `/api/status`.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out: Vec<String> = [
+            &self.database_url,
+            &self.cron_secret,
+            &self.anthropic_api_key,
+            &self.coingecko_api_key,
+            &self.relay_api_key,
+            &self.zerox_api_key,
+            &self.squid_integrator_id,
+            &self.blockchair_api_key,
+            &self.solana_whale_rpc,
+            &self.alchemy_api_key,
+            &self.twitterapi_key,
+            &self.x_bearer_token,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        out.push(self.mail_password.clone());
+        out.push(self.solana_rpc.clone());
+        // A key inside an RPC address (its path or query) is a secret on its own too.
+        for url in [
+            Some(&self.solana_rpc),
+            self.solana_whale_rpc.as_ref(),
+            self.database_url.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.extend(url_secrets(url));
+        }
+        out.retain(|s| s.len() >= 8);
+        out
+    }
+
     pub fn open_to_any_origin(&self) -> bool {
         self.frontend_origins.is_empty() && !self.on_demand
     }
@@ -347,6 +385,32 @@ impl Config {
     }
 }
 
+/// The parts of a URL that can hold a key: a password, query values and long path segments.
+fn url_secrets(url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        if let Some((_, password)) = userinfo.split_once(':') {
+            out.push(password.to_string());
+        }
+    }
+    let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+    out.extend(
+        path.split('/')
+            .filter(|p| p.len() >= 16)
+            .map(str::to_string),
+    );
+    out.extend(
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('=').map(|(_, v)| v))
+            .filter(|v| v.len() >= 16)
+            .map(str::to_string),
+    );
+    out
+}
+
 /// True when `origin` (scheme://host[:port]) points at `host` (a Host header value).
 fn same_host(origin: &str, host: Option<&str>) -> bool {
     let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
@@ -358,6 +422,24 @@ fn same_host(origin: &str, host: Option<&str>) -> bool {
     match authority {
         Some(a) => !a.is_empty() && !a.contains('/') && a.eq_ignore_ascii_case(host),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn keys_inside_urls_count_as_secrets() {
+        let s = url_secrets("https://mainnet.helius-rpc.com/?api-key=abcdef0123456789abcd");
+        assert_eq!(s, vec!["abcdef0123456789abcd".to_string()]);
+        let s = url_secrets("https://eth-mainnet.g.alchemy.com/v2/AbCdEf0123456789xyz");
+        assert!(s.contains(&"AbCdEf0123456789xyz".to_string()));
+        let s = url_secrets(
+            "postgres://postgres.ref:pa55w0rd-very-secret@pooler.supabase.com:6543/postgres",
+        );
+        assert!(s.contains(&"pa55w0rd-very-secret".to_string()));
+        assert!(url_secrets("https://api.mainnet-beta.solana.com").is_empty());
     }
 }
 

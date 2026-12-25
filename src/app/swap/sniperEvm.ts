@@ -13,7 +13,7 @@ import { checkEvmPlan, getQuotes, loadProviderContext, providerById } from './ag
 import { balanceOf } from './balances';
 import { CHAINS, chainByKey, isNative, txUrl, type SwapChain } from './chains';
 import { ensureChain, walletMessage } from './execute';
-import { emitSniperChange, MIN_PASSWORD, openSecret, sealSecret, solanaPasswordOk } from './sniperWallet';
+import { emitSniperChange, MIN_PASSWORD, openSecret, resealChecked, sealedWithOldRounds, sealSecret, solanaPasswordOk } from './sniperWallet';
 import { lookupOnChain, nativeToken } from './tokens';
 import type { Plan, QuoteRequest, Token } from './types';
 import type { EvmWallet } from './wallets';
@@ -29,6 +29,8 @@ interface Stored {
   salt: string;
   iv: string;
   data: string;
+  /** PBKDF2 rounds the key was encrypted with. Absent on wallets made before it was stored. */
+  rounds?: number;
   createdAt: number;
   backedUp: boolean;
 }
@@ -96,6 +98,15 @@ async function decrypt(password: string): Promise<{ address: Address; key: Hex }
 
 export async function unlockEvmSniper(password: string): Promise<void> {
   unlocked = await decrypt(password);
+  // A key sealed with the old round count is sealed again at today's, now that the password is known.
+  const s = read();
+  if (s && sealedWithOldRounds(s)) {
+    try {
+      write({ ...s, ...(await resealChecked(password, bytesOfHex(unlocked.key))) });
+    } catch {
+      /* the old copy stays, and still opens */
+    }
+  }
   emitSniperChange();
 }
 

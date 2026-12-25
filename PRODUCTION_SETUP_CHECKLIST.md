@@ -17,7 +17,8 @@ Add these in Vercel, Project Settings, Environment Variables, then redeploy.
 
 - [ ] `ANTHROPIC_API_KEY` for the AI assistant. Optionally `ANTHROPIC_MODEL`.
 - [ ] `DATABASE_URL`: the Supabase `arctos` project's **Transaction pooler** address (Connect button in Supabase, port 6543), with the database password filled in. Steps are in the README under "The hosted database". After a redeploy, `/api/status` should show `"database": {"configured": true, "connected": true}` and `"keeper": {"offline": true, "durable": true}`.
-- [ ] Check that the "Trade keeper" workflow is running under Actions on GitHub. It is what checks open snipes while you are away. Optionally set `CRON_SECRET` in Vercel and as a repository secret to lock the scheduled check.
+- [ ] Check that the "Trade keeper" workflow is running under Actions on GitHub. It is what checks open snipes while you are away.
+- [ ] Lock the scheduled check: make one long random value and set it as `CRON_SECRET` in Vercel, as the GitHub repository secret `CRON_SECRET`, and in Supabase Vault under the name `arctos_cron_secret` (the database's own minute by minute call reads it from there). Then redeploy.
 - [ ] `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM` for the welcome email.
 - [ ] `COINGECKO_API_KEY` (a free demo key from CoinGecko). It protects the market data from rate limits and makes the sniper check tokens about three times faster.
 - [ ] `RELAY_API_KEY` (free, from dashboard.relay.link). Relay asks for a key on every quote from 2 October 2026, so this keeps Relay swaps and bridges, including Solana bridges, working.

@@ -104,7 +104,7 @@ pub async fn build_state(config: Config) -> Arc<AppState> {
     Arc::new(AppState {
         keeper: keeper::Keeper::new(db.clone(), config.on_demand),
         db,
-        up: Upstream::new(),
+        up: Upstream::new().redacting(config.secret_values()),
         limiter: ratelimit::RateLimiter::new(),
         market: market::MarketStore::default(),
         binance: binance::BinanceStore::new(),
